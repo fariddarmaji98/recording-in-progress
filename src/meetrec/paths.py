@@ -34,6 +34,44 @@ def store_root(settings, path) -> None:
     settings.sync()
 
 
+def commit_root(settings, path) -> None:
+    """`store_root` yang memastikan nilainya benar-benar tersimpan; dipakai saat rekaman ikut dipindah.
+
+    Kalau penyimpanan setelan gagal (berkas setelan tidak bisa ditulis), nilai lama dikembalikan dan `OSError`
+    dilempar: pemindahan dibatalkan utuh, bukan selesai dengan setelan yang kembali ke folder lama (yang
+    sudah kosong) saat aplikasi dibuka lagi.
+    """
+    before = str(settings.value(OUT_SETTING, "") or "")
+    store_root(settings, path)
+    if _persisted(settings):
+        return
+    if before:
+        settings.setValue(OUT_SETTING, before)
+    else:
+        settings.remove(OUT_SETTING)
+    settings.sync()
+    raise OSError("setelan folder penyimpanan tidak bisa disimpan (berkas setelan meetrec tidak bisa ditulis)")
+
+
+def _persisted(settings) -> bool:
+    """Tulis nilai folder sekali lagi lewat objek QSettings BARU dan baca statusnya. Status galat QSettings
+    menempel pada objeknya, jadi status objek setelan yang hidup sepanjang sesi tidak bisa dipakai: satu
+    kegagalan lama akan membuat semua penyimpanan berikutnya tampak gagal."""
+    try:
+        from PySide6.QtCore import QSettings
+
+        fresh = type(settings)(settings.format(), settings.scope(), settings.organizationName(), settings.applicationName())
+        value = settings.value(OUT_SETTING, None)
+        if value is None:
+            fresh.remove(OUT_SETTING)
+        else:
+            fresh.setValue(OUT_SETTING, value)
+        fresh.sync()
+        return fresh.status() == QSettings.Status.NoError
+    except Exception:  # noqa: BLE001 - objek setelan yang bukan QSettings: tidak ada yang bisa diperiksa
+        return True
+
+
 def check_root(path) -> str:
     """"" kalau `path` bisa dipakai sebagai folder induk rekaman, selain itu alasannya.
 

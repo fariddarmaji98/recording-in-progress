@@ -19,6 +19,8 @@ Urutan (`move`), dengan jurnal di `JOURNAL` yang mencatat sampai mana:
 4. "selesai" - yang disisihkan dan yang asli (dari langkah 1) dihapus. Gagal menghapus tidak membatalkan
               apa pun: rekamannya sudah lengkap di folder baru, sisanya dilaporkan.
 
+Hanya satu proses meetrec yang memindah atau memulihkan pada satu waktu (`_exclusive`).
+
 Bebas Qt, supaya bisa diuji tanpa jendela.
 """
 from __future__ import annotations
@@ -27,6 +29,7 @@ import json
 import os
 import shutil
 import threading
+import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -51,6 +54,45 @@ class MoveError(Exception):
 
 class Cancelled(Exception):
     """User menekan Batal: tidak ada rekaman yang berpindah."""
+
+
+# --- satu pemindahan pada satu waktu, juga antarproses ------------------------------------------------------
+class _InProgress(Exception):
+    """Proses meetrec lain sedang memindah atau memulihkan."""
+
+
+@contextmanager
+def _exclusive():
+    """Kunci antarproses di sebelah jurnal. Tanpa ini, meetrec kedua (jendela `meetrec player`, panel kedua)
+    yang dibuka saat pemindahan berjalan membaca jurnalnya sebagai pemindahan yang terputus, mengembalikan
+    rekaman yang baru saja di-rename, lalu proses pertama menghapus yang asli: rekaman hilang dari dua folder.
+
+    Kunci dilepas saat berkasnya ditutup, jadi proses yang mati tidak meninggalkan kunci. Melempar
+    `_InProgress` kalau proses lain memegangnya. Kalau berkas kunci tidak bisa dibuat (folder jurnal tidak
+    bisa ditulisi), jalan tanpa kunci: jurnalnya pun tidak akan bisa ditulis, jadi pemindahan berhenti di situ.
+    """
+    try:
+        JOURNAL.parent.mkdir(parents=True, exist_ok=True)
+        f = open(JOURNAL.with_name(JOURNAL.name + ".kunci"), "a+b")
+    except OSError:
+        yield
+        return
+    try:
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                f.seek(0)
+                msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as e:
+            raise _InProgress() from e
+        yield
+    finally:
+        f.close()
 
 
 # --- rekaman yang sedang dipakai pekerjaan latar -----------------------------------------------------------
@@ -147,22 +189,46 @@ def same_folder(a: Path, b: Path) -> bool:
         return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
 
 
+def aliased(old: Path, new: Path) -> bool:
+    """True kalau `old` dan `new` ternyata folder yang SAMA walau jalur dan nomor disknya berbeda (satu folder
+    jaringan yang terpasang dua kali): `samefile` tidak melihatnya, dan memindah "ke" sana menghapus rekamannya.
+    Dibuktikan dengan berkas penanda: ditulis di `old`, dicari di `new`."""
+    name = f".meetrec-sama-{os.getpid()}-{time.time_ns()}"
+    marker = Path(old) / name
+    try:
+        marker.write_bytes(b"")
+    except OSError:
+        return False  # folder lama tidak ada atau tidak bisa ditulisi: tidak ada yang bisa dipindah dari sana
+    try:
+        return os.path.lexists(Path(new) / name)
+    finally:
+        try:
+            marker.unlink()
+        except OSError:
+            pass
+
+
 def _inside(path: Path, parent: Path) -> bool:
     """`path` sama dengan `parent` atau ada di dalamnya (jalur nyata, simlink diikuti)."""
     p, q = os.path.realpath(path), os.path.realpath(parent)
     return p == q or p.startswith(q.rstrip(os.sep) + os.sep)
 
 
-def recordings_in(root: Path) -> list[Path]:
+def recordings_in(root: Path, strict: bool = False) -> list[Path]:
     """Rekaman selesai langsung di bawah `root`: subfolder yang punya meta.json (ditulis saat Stop).
 
     Folder tanpa meta.json (sedang direkam, sisa crash, atau bukan rekaman) dan folder tersembunyi
     (nama sementara modul ini) tidak dihitung, jadi tidak pernah ikut dipindah.
+    `strict`: folder yang ada tetapi tidak bisa dibaca melempar `OSError`, bukan terbaca sebagai kosong.
     """
     root = Path(root)
     try:
         dirs = sorted(p for p in root.iterdir() if p.is_dir() and not p.is_symlink() and not p.name.startswith("."))
+    except (FileNotFoundError, NotADirectoryError):
+        return []  # folder itu tidak ada: tidak ada rekaman di sana
     except OSError:
+        if strict:
+            raise
         return []
     return [d for d in dirs if (d / "meta.json").is_file()]
 
@@ -172,13 +238,15 @@ def _size(folder: Path) -> int:
 
 
 def plan_move(old: Path, new: Path) -> Plan:
-    """Apa yang akan terjadi kalau rekaman di `old` dipindah ke `new` (yang sudah ada). Tidak mengubah apa pun."""
+    """Apa yang akan terjadi kalau rekaman di `old` dipindah ke `new` (yang sudah ada). Tidak mengubah apa pun.
+    Folder lama yang ada tetapi tidak bisa dibaca melempar `OSError`: kalau terbaca sebagai kosong, folder
+    penyimpanan akan berganti diam-diam dan rekamannya tertinggal tanpa ditanya."""
     old, new = Path(old).expanduser(), Path(new).expanduser()
     plan = Plan(old, new)
     if same_folder(old, new):
         return plan
     new_dev = new.stat().st_dev
-    for d in recordings_in(old):
+    for d in recordings_in(old, strict=True):
         dst = new / d.name
         exists = os.path.lexists(dst)
         if exists and (dst.is_symlink() or not dst.is_dir()):
@@ -255,8 +323,8 @@ def _read_journal() -> tuple[Plan, str] | None:
 def _drop_journal() -> None:
     try:
         JOURNAL.unlink()
-    except FileNotFoundError:
-        pass
+    except OSError:
+        pass  # tidak bisa dihapus sekarang: `recover` berikutnya mengulang langkahnya (aman diulang) lalu menghapusnya
 
 
 def _undo(plan: Plan, renaming: bool) -> list[str]:
@@ -311,17 +379,45 @@ def _finish(plan: Plan) -> list[Path]:
     return left
 
 
+def _away(plan: Plan) -> str:
+    """"" kalau kedua folder terjangkau; selain itu pesan penundaan. Rename sudah dimulai + folder tidak
+    terjangkau = keadaannya tidak bisa diperiksa, jadi tidak boleh dianggap beres."""
+    away = [str(p) for p in (plan.old, plan.new) if not p.is_dir()]
+    if not away:
+        return ""
+    return (f"pemindahan rekaman dari {plan.old} ke {plan.new} terputus, dan {' dan '.join(away)} sekarang tidak terjangkau. "
+            "Sambungkan lagi disknya lalu buka meetrec: pemindahan itu dibereskan saat itu, dan sampai saat itu folder "
+            f"penyimpanan tidak bisa diganti. Kalau folder itu tidak akan kembali, hapus {JOURNAL}.")
+
+
 def recover(active_root: Path | None = None) -> str:
     """Bereskan pemindahan yang terputus (proses mati di tengah jalan). "" = tidak ada yang perlu dibereskan.
 
     Pemindahan dianggap JADI kalau jurnal sudah "selesai" atau setelan folder (`active_root`) sudah menunjuk
     folder baru: sisanya dibuang. Selain itu pemindahan DIBATALKAN: semua kembali seperti sebelum dimulai.
     Dipanggil saat aplikasi dibuka dan sebelum pemindahan berikutnya.
+
+    Tidak menyentuh apa pun kalau proses meetrec lain sedang memindah (jurnalnya milik pemindahan yang
+    masih hidup). Kalau salah satu folder di jurnal tidak terjangkau (disk dicabut), pemulihan DITUNDA dengan
+    `MoveError` dan jurnal dibiarkan: tanpa itu "tidak ada di disk" terbaca sebagai "tidak ada yang perlu
+    dikembalikan", jurnal dihapus, dan isi yang sudah disisihkan di disk itu tidak pernah dikembalikan.
     """
+    try:
+        with _exclusive():
+            return _recover(active_root)
+    except _InProgress:
+        return ""
+
+
+def _recover(active_root: Path | None) -> str:
     got = _read_journal()
     if got is None:
         return ""
     plan, phase = got
+    if phase != "salin":  # saat masih menyalin hanya ada salinan sementara: tidak ada isi yang perlu dikembalikan
+        away = _away(plan)
+        if away:
+            raise MoveError(away)
     if phase == "selesai" or (phase == "rename" and active_root is not None and same_folder(active_root, plan.new)):
         left = _finish(plan)
         _drop_journal()
@@ -330,7 +426,9 @@ def recover(active_root: Path | None = None) -> str:
     stuck = _undo(plan, renaming=phase == "rename")
     if stuck:
         raise MoveError(f"pemindahan rekaman ke {plan.new} terputus dan belum bisa dikembalikan untuk: {', '.join(stuck)}. "
-                        f"Rekaman itu utuh di {plan.new}; coba lagi setelah folder lama {plan.old} bisa ditulisi.", stuck)
+                        f"Tidak ada isi yang dihapus: yang tertahan ada di {plan.new} (rekamannya, atau isi semula folder bernama "
+                        f"sama di '{ASIDE}<nama>'). Dicoba lagi saat meetrec dibuka, setelah {plan.old} dan {plan.new} bisa ditulisi.",
+                        stuck)
     _drop_journal()
     return f"Pemindahan rekaman ke {plan.new} yang terputus sudah dibatalkan: semua rekaman kembali di {plan.old}."
 
@@ -391,14 +489,27 @@ def _verify(src: Path, dst: Path) -> None:
 
 
 def move(plan: Plan, on_progress: Callable[[int, int, str], None] | None = None,
-         cancelled: Callable[[], bool] | None = None, on_committed: Callable[[], None] | None = None) -> Result:
+         cancelled: Callable[[], bool] | None = None, on_committed: Callable[[], None] | None = None,
+         last_chance: Callable[[], bool] | None = None) -> Result:
     """Pindahkan `plan.items`. Berhasil semua, atau `MoveError` / `Cancelled` tanpa ada yang berubah.
 
-    `on_progress(byte selesai, byte total, nama)` selama menyalin. `cancelled()` True = berhenti (berlaku
-    sampai penyalinan selesai; rename tidak bisa dibatalkan di tengah). `on_committed()` dipanggil saat
-    semua rekaman sudah di folder baru dan sebelum apa pun dihapus; pemanggil menyimpan setelan di situ.
+    `on_progress(byte selesai, byte total, nama)` selama menyalin. `cancelled()` True = berhenti; ditanya
+    selama menyalin. `last_chance()` (bawaan: `cancelled`) ditanya SEKALI tepat sebelum rename pertama: True =
+    batal; setelah itu pemindahan tidak bisa dibatalkan lagi, dan pemanggil tahu persis kapan itu terjadi.
+    `on_committed()` dipanggil saat semua rekaman sudah di folder baru dan sebelum apa pun dihapus; pemanggil
+    menyimpan setelan di situ, dan kalau ia melempar, pemindahan dikembalikan seperti semula.
     """
-    recover(plan.old)  # sisa pemindahan lama yang terputus dibereskan dulu (setelan masih folder lama)
+    try:
+        with _exclusive():
+            return _move(plan, on_progress, cancelled, on_committed, last_chance)
+    except _InProgress:
+        raise MoveError("pemindahan rekaman lain sedang berjalan di jendela meetrec lain. Tunggu sampai selesai, lalu coba lagi.") from None
+
+
+def _move(plan: Plan, on_progress, cancelled, on_committed, last_chance) -> Result:
+    _recover(plan.old)  # sisa pemindahan lama yang terputus dibereskan dulu (setelan masih folder lama)
+    if aliased(plan.old, plan.new):
+        raise MoveError("folder baru ternyata folder yang sama dengan folder lama (terpasang di dua jalur); tidak ada yang perlu dipindah.")
     reason = precheck(plan)
     if reason:
         raise MoveError(reason)
@@ -423,7 +534,7 @@ def move(plan: Plan, on_progress: Callable[[int, int, str], None] | None = None,
             _copy_tree(it.src, it.tmp, tick, cancelled)
             _step("cocokkan")
             _verify(it.src, it.tmp)
-        if cancelled():
+        if (last_chance or cancelled)():
             raise Cancelled()
         _write_journal(plan, "rename")
         renaming = True
@@ -439,12 +550,15 @@ def move(plan: Plan, on_progress: Callable[[int, int, str], None] | None = None,
         if on_committed:
             on_committed()                  # 3. setelan folder baru disimpan: pemindahan jadi
     except BaseException as e:
+        away = _away(plan) if renaming else ""
+        if away:  # disk hilang di tengah rename: jurnal dibiarkan, `recover` membereskannya saat disk kembali
+            raise MoveError(away, [it.name for it in plan.items]) from e
         stuck = _undo(plan, renaming)
         if not stuck:
             _drop_journal()  # kalau ada yang tertahan, jurnal dibiarkan: `recover` mencoba lagi nanti
         if isinstance(e, OSError) or stuck:
             what = "dibatalkan" if isinstance(e, Cancelled) else f"gagal: {getattr(e, 'strerror', None) or e}"
-            tail = (" Belum bisa dikembalikan ke folder lama (utuh di folder baru, dicoba lagi saat aplikasi dibuka): "
+            tail = (" Belum bisa dikembalikan ke folder lama (tidak ada isi yang dihapus; dicoba lagi saat aplikasi dibuka): "
                     + ", ".join(stuck) + ".") if stuck else ""
             raise MoveError(f"pemindahan {what}.{tail}", stuck) from e
         raise

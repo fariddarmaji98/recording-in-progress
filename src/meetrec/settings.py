@@ -6,6 +6,7 @@ Cloud:   rclone setup and cloud accounts. These act at once (they are not part o
 """
 from __future__ import annotations
 
+import threading
 from pathlib import Path
 
 from PySide6.QtCore import QSettings, QSize, Qt, Signal
@@ -15,7 +16,7 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QFil
 from . import cloud, mcpconn, relocate, upload
 from .job import Job
 from .meetbridge import DEFAULT_PORT
-from .paths import DEFAULT_OUT, check_root, recordings_root, store_root
+from .paths import DEFAULT_OUT, check_root, commit_root, recordings_root, store_root
 from .widgets import BUTTON_STYLE, FG, SECTION_STYLE, IconButton, Section, SidebarPages, make_icon
 
 AUDIO_RATES = [(16000, "16 kHz: hemat tempat, cukup untuk suara"), (24000, "24 kHz"), (48000, "48 kHz: kualitas tertinggi")]
@@ -81,6 +82,7 @@ class MoveDialog(QDialog):
 
     _progress = Signal(int, str)
     _committed = Signal()
+    _locked = Signal()
 
     def __init__(self, parent, plan: "relocate.Plan", settings: QSettings):
         super().__init__(parent)
@@ -88,6 +90,9 @@ class MoveDialog(QDialog):
         self.result_: relocate.Result | None = None
         self.error = ""  # "" = semua rekaman di plan sudah di folder baru
         self._stop = False
+        self._past_cancel = False        # True = rename sudah dimulai: Batal tidak berlaku lagi
+        self._gate = threading.Lock()    # Batal (thread Qt) vs kesempatan terakhir (thread kerja): salah satu menang, utuh
+        self._commit_error = ""
         self._pct = -1
         self.setWindowTitle("Memindahkan rekaman")
         self.setModal(True)
@@ -98,8 +103,8 @@ class MoveDialog(QDialog):
         self.label.setWordWrap(True)
         self.bar = QProgressBar()
         self.bar.setRange(0, 100 if plan.copy_bytes else 0)
-        self.cancel_btn = QPushButton("Batal")
-        self.cancel_btn.clicked.connect(self.reject)
+        self.cancel_btn = QPushButton("Batal", self)  # induk diberi di sini: tanpa itu tombolnya tetap milik Python
+        self.cancel_btn.clicked.connect(self.reject)   # (layout-nya belum berinduk) dan bisa terhapus dua kali
         row = QHBoxLayout()
         row.addStretch(1)
         row.addWidget(self.cancel_btn)
@@ -107,9 +112,10 @@ class MoveDialog(QDialog):
         v.addWidget(self.bar)
         v.addLayout(row)
         self._progress.connect(self._show_progress)
+        self._locked.connect(self._show_locked)
         # Setelan folder baru disimpan saat semua rekaman sudah di sana dan SEBELUM yang asli dihapus;
         # thread kerja menunggu sampai itu selesai di thread Qt.
-        self._committed.connect(lambda: store_root(self.settings, self.plan.new), Qt.ConnectionType.BlockingQueuedConnection)
+        self._committed.connect(self._store, Qt.ConnectionType.BlockingQueuedConnection)
         self.job = Job(self._work)
         self.job.done.connect(self._finished)
 
@@ -118,6 +124,30 @@ class MoveDialog(QDialog):
         self.job.start()
         self.exec()
         return not self.error
+
+    def _store(self) -> None:
+        try:
+            commit_root(self.settings, self.plan.new)
+        except Exception as e:  # noqa: BLE001 - dilempar ulang di thread kerja (`_commit`), supaya pemindahan dikembalikan
+            self._commit_error = str(e) or e.__class__.__name__
+
+    def _commit(self) -> None:
+        self._committed.emit()  # menunggu `_store` selesai di thread Qt
+        if self._commit_error:
+            raise OSError(self._commit_error)
+
+    def _last_chance(self) -> bool:
+        """Ditanya `relocate.move` sekali, tepat sebelum rename pertama. True = Batal sudah ditekan."""
+        with self._gate:
+            if self._stop:
+                return True
+            self._past_cancel = True
+        self._locked.emit()
+        return False
+
+    def _show_locked(self) -> None:
+        self.cancel_btn.setEnabled(False)
+        self.label.setText(f"Menyelesaikan pemindahan ke {self.plan.new}… (sudah tidak bisa dibatalkan)")
 
     def _work(self) -> None:
         def progress(done: int, total: int, name: str) -> None:
@@ -128,7 +158,7 @@ class MoveDialog(QDialog):
 
         try:
             self.result_ = relocate.move(self.plan, on_progress=progress, cancelled=lambda: self._stop,
-                                         on_committed=self._committed.emit)
+                                         on_committed=self._commit, last_chance=self._last_chance)
         except relocate.Cancelled:
             self.error = "pemindahan dibatalkan. Tidak ada rekaman yang berpindah; folder lama tetap dipakai."
         except relocate.MoveError as e:
@@ -146,7 +176,10 @@ class MoveDialog(QDialog):
         super().done(int(QDialog.DialogCode.Rejected if self.error else QDialog.DialogCode.Accepted))
 
     def reject(self) -> None:
-        self._stop = True
+        with self._gate:
+            if self._past_cancel:  # rename sudah dimulai: pemindahan diselesaikan, jangan mengaku membatalkan
+                return
+            self._stop = True
         self.cancel_btn.setEnabled(False)
         self.label.setText("Membatalkan… salinan sementara dibuang.")
 
@@ -162,7 +195,7 @@ def change_root(parent, settings: QSettings, new, uploads=None) -> tuple[bool, s
     if err:
         return False, f"Lokasi penyimpanan ditolak: {err}"
     old, new = recordings_root(settings), Path(str(new).strip()).expanduser()
-    if relocate.same_folder(old, new):
+    if relocate.same_folder(old, new) or relocate.aliased(old, new):  # folder yang sama (juga lewat jalur lain): tidak ada yang dipindah
         store_root(settings, new)
         return True, ""
     try:
@@ -179,6 +212,16 @@ def change_root(parent, settings: QSettings, new, uploads=None) -> tuple[bool, s
         return False, f"Folder tidak diganti: {plan.blocked}"
     if not ask_move(parent, plan):
         return False, f"Folder tidak diganti: {len(plan.items)} rekaman di folder lama tidak dipindahkan (dijawab Tidak)."
+    asked = [(i.name, i.replace) for i in plan.items]
+    try:
+        plan = relocate.plan_move(old, new)  # selagi pertanyaan terbuka isi folder bisa berubah (unduhan cloud selesai, rekaman baru)
+    except OSError as e:
+        return False, f"Folder tidak diganti: folder lama tidak bisa dibaca ({e.strerror or e})"
+    if [(i.name, i.replace) for i in plan.items] != asked:
+        return False, ("Folder tidak diganti: isi folder berubah selagi pertanyaan terbuka (sekarang "
+                       f"{len(plan.items)} rekaman, {len(plan.replaced)} menggantikan). Tekan Simpan lagi untuk pertanyaan yang baru.")
+    if plan.blocked:
+        return False, f"Folder tidak diganti: {plan.blocked}"
     if uploads is not None and uploads.busy():
         return False, ("Folder tidak diganti: masih ada upload atau unduhan cloud yang berjalan. "
                        "Tunggu sampai selesai (atau batalkan), lalu coba lagi.")
@@ -195,8 +238,7 @@ def change_root(parent, settings: QSettings, new, uploads=None) -> tuple[bool, s
     if res.leftovers:
         message += (" Sisa yang tidak bisa dihapus (rekamannya sudah lengkap di folder baru): "
                     + ", ".join(str(p) for p in res.leftovers) + ".")
-    store_root(settings, new)
-    return True, message
+    return True, message  # setelannya sudah disimpan `MoveDialog._store`, sebelum yang asli dihapus
 
 
 # --- General -----------------------------------------------------------------------------------------

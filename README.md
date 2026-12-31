@@ -81,9 +81,12 @@ Kolom jalur bisa diketik, dipilih lewat **Pilih…**, atau dikembalikan dengan *
   - Disk yang sama: tiap folder rekaman di-rename. Gagal di tengah: yang sudah di-rename dikembalikan.
   - Disk lain: semua rekaman **disalin dulu** ke nama sementara tersembunyi di folder baru (`.pindah-<nama>.part`), tiap berkas di-`fsync` dan ukurannya dicocokkan dengan aslinya; waktu ubah berkas ikut disalin. Baru setelah semuanya lengkap, nama sementara di-rename ke nama akhir. Yang asli dihapus paling akhir, setelah setelan folder baru tersimpan.
   - Isi yang digantikan disisihkan dulu (`.diganti-<nama>`) dan baru dibuang setelah seluruh pemindahan jadi.
-- **Ditolak sebelum mulai** (tidak ada yang berubah): ruang kosong di disk tujuan kurang dari ukuran yang harus disalin + 64 MB (angkanya disebut); ada upload atau unduhan cloud yang berjalan; ada transkrip, analisis pembicara, atau pembuatan `full.mp4` yang masih menulis ke rekaman yang akan dipindah atau diganti; nama yang sama di tujuan ternyata berkas, bukan folder; folder baru ada di dalam sebuah rekaman.
-- **Aplikasi mati di tengah pemindahan** (crash, listrik padam, kill): tiap langkah dicatat di `~/.meetrec/pindah-jurnal.json`. Saat aplikasi dibuka lagi (panel atau `meetrec player`), pemindahan yang terputus dibereskan dan panel memberi tahu: kalau setelan folder baru belum tersimpan, semuanya **dikembalikan** ke folder lama; kalau sudah tersimpan, sisanya (yang asli dan isi yang digantikan) dibuang. Folder sementara tidak pernah tampil sebagai rekaman di daftar.
+- **Ditolak sebelum mulai** (tidak ada yang berubah): ruang kosong di disk tujuan kurang dari ukuran yang harus disalin + 64 MB (angkanya disebut); ada upload atau unduhan cloud yang berjalan; ada transkrip, analisis pembicara, atau pembuatan `full.mp4` yang masih menulis ke rekaman yang akan dipindah atau diganti; nama yang sama di tujuan ternyata berkas, bukan folder; folder baru ada di dalam sebuah rekaman; folder lama ada tetapi tidak bisa dibaca (tidak dianggap kosong); meetrec lain sedang memindah (hanya satu pemindahan pada satu waktu, juga antar jendela/proses, lewat berkas kunci `~/.meetrec/pindah-jurnal.json.kunci`); isi folder berubah selagi pertanyaan terbuka (rekaman baru muncul, mis. unduhan cloud selesai: tekan Simpan lagi untuk pertanyaan yang baru). Folder baru yang ternyata folder lama lewat jalur lain langsung dipakai tanpa memindah apa pun.
+- **Batal** berlaku selama menyalin. Begitu rename dimulai tombolnya mati dan jendela menulis "sudah tidak bisa dibatalkan": pemindahan diselesaikan.
+- **Setelan folder baru tidak bisa disimpan** (berkas setelan tidak bisa ditulis): pemindahan dikembalikan seperti semula, dengan pesan itu.
+- **Aplikasi mati di tengah pemindahan** (crash, listrik padam, kill): tiap langkah dicatat di `~/.meetrec/pindah-jurnal.json`. Saat aplikasi dibuka lagi (panel atau `meetrec player`), pemindahan yang terputus dibereskan dan panel memberi tahu: kalau setelan folder baru belum tersimpan, semuanya **dikembalikan** ke folder lama; kalau sudah tersimpan, sisanya (yang asli dan isi yang digantikan) dibuang. Folder sementara tidak pernah tampil sebagai rekaman di daftar. Kalau salah satu folder di catatan itu tidak terjangkau (disk dicabut) dan rename sudah dimulai, pemulihan **ditunda**: catatannya dibiarkan, panel menyebut folder mana yang hilang, dan folder penyimpanan tidak bisa diganti sampai disk tersambung lagi dan meetrec dibuka (atau catatan itu dihapus sendiri kalau disknya tidak akan kembali). Hal yang sama berlaku bila disk hilang di tengah rename selagi jendela progres terbuka.
 - Sisa yang tidak bisa dihapus setelah pemindahan jadi (mis. izin berkas) tidak membatalkan apa pun: rekamannya sudah lengkap di folder baru, dan jalur sisanya disebut di pesan.
+- **Batas yang diketahui:** pengecekan "masih ada pekerjaan yang menulis ke rekaman" hanya melihat pekerjaan di jendela meetrec yang sama. `meetrec transcribe` / `analyze` yang dijalankan di terminal, atau meetrec kedua, tidak terlihat: hasil yang mereka tulis ke rekaman di folder lama setelah rekaman itu selesai disalin ikut terhapus bersama aslinya (rekamannya sendiri tetap lengkap di folder baru).
 
 **Server MCP.** Halaman MCP menyambungkan meetrec ke server MCP milik project lain (sekarang satu: `ultraman-transkrip` di `http://127.0.0.1:8100/mcp`). meetrec **hanya menyambung** — servernya dijalankan project pemiliknya sendiri, tombol Sambung tidak menyalakannya.
 
@@ -276,7 +279,13 @@ Uji tanpa rekam: `testdata/` (suara TTS sintetis, kebenaran di `testdata/truth.m
 Uji terarah lokasi penyimpanan, pemindahan rekaman, dan nama berkas transkrip (tanpa mic, tanpa server transkrip; setelan dan catatan pemindahan yang asli tidak disentuh). Pemindahan diuji dengan gagal dan mati paksa di tiap langkah, Batal di tengah menyalin, dan (macOS) disk kedua sungguhan berupa disk image kecil yang dipasang sementara:
 
 ```bash
-.venv/bin/python scripts/uji_lokasi_transkrip.py
+.venv/bin/python scripts/uji_lokasi_transkrip.py                        # jendela offscreen
+QT_QPA_PLATFORM=cocoa .venv/bin/python scripts/uji_lokasi_transkrip.py  # jendela sungguhan di layar (macOS)
+.venv/bin/python scripts/uji_pindah_gb.py                               # ukuran GB: klon rekaman di ~/Recordings/meetrec
 ```
+
+Bagian D skrip pertama berisi temuan fase testing (dua proses meetrec, disk tujuan dicabut, setelan tidak bisa disimpan, objek Qt yang dibuang di thread kerja).
+`uji_pindah_gb.py` hanya MEMBACA folder rekaman asli: isinya diklon (`cp -c`, klon APFS) ke folder sementara, dipindah ke disk image sparse dan balik
+(termasuk Batal dan `SIGKILL` di tengah menyalin), dicocokkan per berkas dengan SHA-256, lalu sidik folder asli dibandingkan sebelum vs sesudah.
 
 Temuan terukur: [docs/FINDINGS.md](docs/FINDINGS.md).

@@ -74,3 +74,25 @@ Input: `mic.wav` (A, Indonesia) + `system.wav` (B dan C overlap), 21 detik. Tota
 - Zona overlap antar peserta remote ditandai `(overlap)`, tidak ditebak.
 - Kalimat pertama Remote 2 ("I think both of you are missing the point.") **hilang**: Whisper menulis satu aliran kata saja saat dua orang bicara bersamaan. Ini batas Whisper, bukan `merge.py`.
 - `large-v3-turbo` macet di Mac 8 GB yang sedang penuh (butuh ±2 GB, sisa RAM ±70 MB, swap penuh). `small` jalan. Pakai `--model small` kalau RAM sempit.
+
+
+## Objek Qt yang dibuang pengumpul sampah di thread kerja mematikan aplikasi (31 Des 2026)
+
+Ditemukan saat uji `scripts/uji_lokasi_transkrip.py` dijalankan di layar sungguhan (`QT_QPA_PLATFORM=cocoa`): 5 dari 5 kali berhenti dengan
+`Segmentation fault` di titik yang sama. Laporan crash macOS (`~/Library/Logs/DiagnosticReports/Python-*.ips`), thread utama:
+`_Py_HandlePending -> _make_pending_calls -> mainThreadDeletionHandler (libshiboken6 6.12)`.
+
+- Polanya: jendela menyimpan `Job`, `Job.fn` memegang jendela (lingkaran). Setelah ditutup, jendela baru dibuang pengumpul sampah Python, di
+  thread mana pun yang memicunya (thread transkrip berikutnya, thread HTTP). shiboken lalu menjadwalkan penghapusan objek C++-nya ke thread utama,
+  dan penghapusan itu yang jatuh.
+- Direproduksi tanpa layar: `gc.disable()`, tutup jendela Buat transkrip setelah job selesai, `gc.collect()` di `threading.Thread`. Keluar 139,
+  juga di `origin/main` (b722f9a): jadi sudah ada sebelum branch lokasi penyimpanan. Jalur pemakai: Buat transkrip dijalankan lagi di pemutar yang
+  sama (model atau mode lain). `MoveDialog` (baru di branch ini) punya pola yang sama, ditambah tombol Batal yang tetap milik Python karena
+  dimasukkan ke layout yang belum berinduk.
+- Dengan `gc.set_debug(gc.DEBUG_SAVEALL)` (sampah ditahan) uji yang sama lulus di cocoa; koleksi di thread non-utama saat itu memuat
+  `MoveDialog` x2, `QPushButton` (milik Python) x2, `Job` x2.
+- Perbaikan: `Job._release` melepas `fn` di thread Qt setelah `done` (lingkaran putus, jendela bebas saat rujukan terakhirnya lepas, di thread Qt);
+  `TranskripWindow._dispose` (`deleteLater` setelah ditutup dan job selesai); tombol Batal `MoveDialog` diberi induk.
+- Sesudahnya: cocoa 3 dari 3 kali 146 lulus; koleksi di thread non-utama tidak lagi memuat widget.
+- Tidak bisa kubuktikan: mekanisme persis di dalam shiboken (kenapa `QDialog` turunan Python yang minimal tidak jatuh pada pola yang sama).
+  Dicoba: lima varian minimal (QObject, QDialog, + sinyal sendiri, + sinyal dari thread kerja, + deleteLater), semuanya keluar 0.

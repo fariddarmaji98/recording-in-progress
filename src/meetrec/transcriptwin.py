@@ -229,6 +229,7 @@ class TranskripWindow(QDialog):
 
     def _finished(self, err: str) -> None:
         if self._closed:
+            self._dispose()  # jendela ditutup selagi job jalan: job-nya baru saja selesai
             return
         for w in (self.lang, self.engine, self.verbatim, self.go):
             w.setEnabled(True)
@@ -245,3 +246,17 @@ class TranskripWindow(QDialog):
     def closeEvent(self, e) -> None:
         self._closed = True  # job tetap jalan; hasilnya dibaca player saat dibuka
         super().closeEvent(e)
+        if not (self.job and self.job.isRunning()):
+            self._dispose()
+
+    def _dispose(self) -> None:
+        """Hapus objek Qt jendela ini sekarang, di thread Qt.
+
+        Jendela yang sudah ditutup tetap terikat ke job-nya (job -> fungsi kerja -> jendela), jadi Python baru
+        membuangnya lewat pengumpul sampah, dan itu bisa terjadi di thread kerja transkrip BERIKUTNYA. Objek Qt
+        jendela ini yang dibuang dari thread lain membuat aplikasi mati (segfault di
+        `mainThreadDeletionHandler` shiboken): terjadi saat Buat transkrip dijalankan lagi dengan model atau
+        mode lain. `deleteLater` membuang objek Qt-nya di sini; yang tersisa untuk pengumpul sampah hanya
+        pembungkus Python-nya. Selagi job masih jalan jendela belum boleh dibuang: job memancarkan sinyalnya.
+        """
+        self.deleteLater()

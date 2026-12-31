@@ -10,6 +10,10 @@ untuk mencampur wav, dan (macOS) disk kedua berupa disk image APFS kecil yang di
 folder uji untuk pemindahan lintas disk dan disk penuh. Yang ditiru: server transkrip (HTTP lokal di
 port acak) dan perangkat rekam. Gagal dan mati paksa disuntikkan di tiap langkah pemindahan
 (`relocate._step`); mati paksa dijalankan di proses anak yang keluar dengan `os._exit`.
+Bagian D = temuan fase testing (31 Des 2026): tiap butirnya gagal di kode sebelum perbaikannya (dua proses
+meetrec bersamaan, disk tujuan dicabut, setelan tidak bisa disimpan, folder lama tidak terbaca, Batal setelah
+rename dimulai, isi folder berubah selagi ditanya, objek Qt yang dibuang pengumpul sampah di thread kerja).
+Di layar sungguhan: `QT_QPA_PLATFORM=cocoa .venv/bin/python scripts/uji_lokasi_transkrip.py`.
 Setelan aplikasi dialihkan ke satu berkas .ini di folder sementara: kelas QSettings diganti sebelum
 kode meetrec dimuat, karena `QSettings("meetrec", "meetrec")` selalu memakai format asli OS dan
 mengabaikan `setDefaultFormat`. Skrip berhenti sebelum menulis apa pun kalau pengalihan itu tidak
@@ -26,6 +30,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import types
 import wave
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -233,6 +238,117 @@ if mode == "salin":
         i.copy = True
 relocate.move(plan, on_committed=lambda: marker.write_text(str(new), encoding="utf-8"))
 """
+
+
+# Proses lain yang sedang memindah: berhenti menunggu tepat setelah semua rename, sebelum setelan disimpan.
+HOLD_DRIVER = """
+import sys, time
+sys.path.insert(0, sys.argv[1])
+from pathlib import Path
+from meetrec import relocate
+old, new, journal, base = (Path(a) for a in sys.argv[2:6])
+relocate.JOURNAL = journal
+def step(label):
+    if label == "setelan":
+        (base / "ditahan").write_text("x")
+        while not (base / "lanjut").exists():
+            time.sleep(0.01)
+relocate._step = step
+plan = relocate.plan_move(old, new)
+for i in plan.items:
+    i.copy = True
+relocate.move(plan, on_committed=lambda: (base / "setelan").write_text(str(new), encoding="utf-8"))
+"""
+
+# Aplikasi diminta keluar (app.quit, seperti SIGTERM) selagi jendela pemindahan terbuka. Proses sendiri:
+# setelah app.quit tanpa app.exec, event loop berikutnya di proses itu langsung berhenti.
+QUIT_DRIVER = """
+import json, os, shutil, sys, time
+sys.path.insert(0, sys.argv[1])
+import uji_lokasi_transkrip as u
+print("TMP", u.TMP, flush=True)
+from PySide6.QtCore import QSettings, QTimer
+from PySide6.QtWidgets import QApplication
+app = QApplication(sys.argv)
+from meetrec import paths, relocate, settings as sm
+s = QSettings("meetrec", "meetrec")
+assert str(u.TMP) in s.fileName()
+relocate.JOURNAL = u.TMP / "jurnal.json"
+old, new, (b_old, b_new), (a_old, a_new) = u.fixture(u.TMP / "q")
+paths.store_root(s, old)
+sm.ask_move = lambda parent, plan: True
+real_plan = relocate.plan_move
+def plan_copy(o, n):
+    plan = real_plan(o, n)
+    for i in plan.items:
+        i.copy = True
+    return plan
+relocate.plan_move = plan_copy
+relocate._step = lambda label: time.sleep(0.05) if label == "salin-berkas" else None
+QTimer.singleShot(150, app.quit)
+try:
+    ok, msg = sm.change_root(None, s, new)
+    out = {"ok": ok, "msg": msg}
+except BaseException as e:
+    out = {"exc": repr(e)}
+out.update(utuh_lama=u.snapshot(old) == b_old and u.snapshot(new) == b_new and paths.recordings_root(s) == old,
+           utuh_baru=u.snapshot(old) == a_old and u.snapshot(new) == a_new and paths.recordings_root(s) == new,
+           journal=relocate.JOURNAL.exists())
+print("HASIL", json.dumps(out), flush=True)
+shutil.rmtree(u.TMP, ignore_errors=True)
+os._exit(0)
+"""
+
+# Jendela Buat transkrip yang sudah ditutup, lalu pengumpul sampah Python jalan di thread kerja (seperti thread
+# transkrip berikutnya). Proses sendiri: kalau salah, prosesnya mati dengan segfault.
+GC_DRIVER = """
+import gc, os, shutil, sys, threading, weakref
+sys.path.insert(0, sys.argv[1])
+import uji_lokasi_transkrip as u
+print("TMP", u.TMP, flush=True)
+from PySide6.QtCore import QEventLoop, QSettings, QTimer
+from PySide6.QtWidgets import QApplication
+app = QApplication(sys.argv)
+from meetrec.transcriptwin import TranskripWindow
+assert str(u.TMP) in QSettings("meetrec", "meetrec").fileName()
+fake = u.FakeServer()
+os.environ["MEETREC_TRANSKRIP_URL"] = fake.base
+rec = u.make_recording(u.TMP / "r", "2026-04-04_10-00-00")
+fake.title = rec.name
+gc.disable()
+def spin(ms):
+    loop = QEventLoop(); QTimer.singleShot(ms, loop.quit); loop.exec()
+def once(close_early):
+    w = TranskripWindow(rec)
+    loop = QEventLoop(); w.done.connect(lambda err: loop.quit()); QTimer.singleShot(30000, loop.quit)
+    w.start()
+    if close_early:      # ditutup selagi transkrip jalan; job-nya selesai sesudahnya
+        w.close(); w.job._thread.join(30); spin(200)
+    else:
+        loop.exec(); w.job._thread.join(5); w.close()
+    refs.append(weakref.ref(w))
+refs = []
+for early in (False, True, False):
+    once(early)
+spin(100)
+print("HIDUP", sum(r() is not None for r in refs), flush=True)   # 0 = sudah dibebaskan di thread Qt, tanpa pengumpul sampah
+n = []
+t = threading.Thread(target=lambda: n.append(gc.collect())); t.start(); t.join()
+spin(500)
+print("SELAMAT", n[0], sorted(p.name for p in rec.glob("transcript*.md")), flush=True)
+shutil.rmtree(u.TMP, ignore_errors=True)
+os._exit(0)
+"""
+
+
+def run_driver(code: str, *args: str, timeout: int = 180) -> tuple[int, str]:
+    """Jalankan driver di proses anak. (kode keluar, stdout). Folder sementara anak dibuang juga kalau ia mati."""
+    run = subprocess.run([sys.executable, "-X", "faulthandler", "-c", code, str(REPO / "scripts"), *args],
+                         capture_output=True, text=True, timeout=timeout)
+    for line in run.stdout.splitlines():
+        if line.startswith("TMP "):
+            shutil.rmtree(line[4:], ignore_errors=True)
+    return run.returncode, run.stdout + ("\n" + run.stderr.strip().splitlines()[0] if run.returncode and run.stderr.strip() else "")
 
 
 @contextlib.contextmanager
@@ -538,6 +654,289 @@ def uji_pindah(app, s, QDialog, QTimer) -> None:
             check("C8 disk penuh sungguhan di tengah menyalin: gagal dengan galat OS", "No space left" in got, got)
             check("C8 ...folder lama utuh; disk tujuan persis seperti semula (isi bernama sama tidak tersentuh, tanpa salinan sementara)",
                   snapshot(old) == b_old and snapshot(new) == b_new and not relocate.JOURNAL.exists())
+    relocate.JOURNAL = TMP / "jurnal-utama.json"
+
+
+def uji_temuan(app, s, QDialog, QTimer) -> None:
+    """D. Temuan fase testing: tiap butir gagal di kode sebelum perbaikannya."""
+    from PySide6.QtCore import QObject, QSettings
+
+    from meetrec import paths, relocate, settings as settings_mod
+
+    print("\n== D. Temuan fase testing ==")
+    no_step, real_ask = relocate._step, settings_mod.ask_move
+
+    def forced_copy(old: Path, new: Path) -> "relocate.Plan":
+        plan = relocate.plan_move(old, new)
+        for i in plan.items:
+            i.copy = True
+        return plan
+
+    # D1: jendela Buat transkrip yang sudah ditutup tidak boleh mematikan aplikasi saat transkrip berikutnya jalan
+    code, out = run_driver(GC_DRIVER)
+    check("D1 jendela Buat transkrip ditutup lalu pengumpul sampah jalan di thread kerja: aplikasi tetap hidup",
+          code == 0 and "SELAMAT" in out, f"keluar={code} {out.strip().splitlines()[-1] if out.strip() else ''}")
+    check("D1 ...dan jendela yang sudah ditutup dibebaskan di thread Qt, tanpa menunggu pengumpul sampah",
+          "HIDUP 0" in out, next((x for x in out.splitlines() if x.startswith("HIDUP")), "tidak ada baris HIDUP"))
+
+    # D2: dua proses meetrec. Proses lain sedang memindah; proses ini dibuka (pemulihan) dan mencoba memindah.
+    base = TMP / "d2"
+    journal = base / "jurnal.json"
+    old, new, (b_old, b_new), (a_old, a_new) = fixture(base)
+    child = subprocess.Popen([sys.executable, "-c", HOLD_DRIVER, str(REPO / "src"), str(old), str(new), str(journal), str(base)])
+    t0 = time.monotonic()
+    while not (base / "ditahan").exists() and child.poll() is None and time.monotonic() - t0 < 60:
+        time.sleep(0.01)
+    relocate.JOURNAL = journal
+    try:
+        note = repr(relocate.recover(old))
+    except Exception as e:  # noqa: BLE001
+        note = f"galat: {e!r}"
+    check("D2 proses lain sedang memindah: pemulihan di proses ini tidak menyentuh apa pun",
+          note == "''" and journal.exists() and all((new / n / "meta.json").is_file() and (old / n / "meta.json").is_file() for n in NAMES), note)
+    try:
+        relocate.move(relocate.plan_move(old, new))
+        got = "jalan"
+    except Exception as e:  # noqa: BLE001
+        got = str(e)
+    check("D2 ...dan pemindahan kedua ditolak", "sedang berjalan" in got, got)
+    (base / "lanjut").write_text("x")
+    code = child.wait(60)
+    check("D2 proses pertama selesai: semua rekaman lengkap di folder baru, tidak ada yang hilang",
+          code == 0 and snapshot(new) == a_new and snapshot(old) == a_old and (base / "setelan").exists() and not journal.exists(),
+          f"keluar={code}; di folder baru: {sorted(k for k in snapshot(new) if k.endswith('/') and '/' not in k[:-1])}")
+
+    # D3: proses mati di tengah penggantian di disk lain, lalu disk itu dicabut sebelum aplikasi dibuka lagi
+    with second_disk(160) as disk:  # ruang kosong harus di atas batas aman 64 MiB
+        if disk is None:
+            print("LEWAT  D3 disk tujuan dicabut: hdiutil tidak tersedia di OS ini")
+        else:
+            labels: list = []
+            relocate._step, relocate.JOURNAL = labels.append, TMP / "d3-hitung.json"
+            p_old, p_new, _b, _a = fixture(TMP / "d3-hitung")
+            relocate.move(forced_copy(p_old, p_new))  # urutan langkah jalur salin = urutan di disk lain sungguhan
+            relocate._step = no_step
+            k = [i for i, x in enumerate(labels, start=1) if x == "rename"][1]
+            base = TMP / "d3"
+            journal = base / "jurnal.json"
+            old, new, (b_old, b_new), _after = fixture(base, new=disk / "rekaman")
+            run = subprocess.run([sys.executable, "-c", KILL_DRIVER, str(REPO / "src"), str(old), str(new), str(journal), str(base / "m"), "rename", str(k)],
+                                 capture_output=True, text=True, timeout=120)
+            check("D3 proses mati di tengah penggantian di disk lain (isi tujuan sudah disisihkan)",
+                  run.returncode == 9 and (new / (relocate.ASIDE + CLASH)).exists() and not (new / CLASH).exists(),
+                  f"keluar={run.returncode} {run.stderr.strip().splitlines()[-1] if run.stderr.strip() else ''}")
+            subprocess.run(["hdiutil", "detach", "-quiet", "-force", str(disk)], capture_output=True, timeout=120)
+            relocate.JOURNAL = journal
+            try:
+                got = relocate.recover(old)
+            except relocate.MoveError as e:
+                got = f"MoveError: {e}"
+            check("D3 disk tujuan dicabut lalu aplikasi dibuka: pemulihan ditunda, catatannya tetap ada, folder lama utuh",
+                  got.startswith("MoveError") and "tidak terjangkau" in got and journal.exists() and snapshot(old) == b_old, got)
+            try:
+                relocate.move(relocate.plan_move(old, TMP / "d3-hitung" / "lama"))
+                got = "jalan"
+            except relocate.MoveError as e:
+                got = str(e)
+            check("D3 ...dan selama itu folder penyimpanan tidak bisa diganti (catatan lama tidak tertimpa)", "tidak terjangkau" in got and journal.exists(), got)
+            subprocess.run(["hdiutil", "attach", "-quiet", "-nobrowse", "-mountpoint", str(disk), str(disk.parent / "img.dmg")],
+                           check=True, capture_output=True, timeout=120)
+            try:
+                note = relocate.recover(old)
+            except relocate.MoveError as e:
+                note = f"MoveError: {e}"
+            check("D3 disk dipasang lagi: pemindahan dibatalkan, kedua folder persis seperti semula",
+                  "sudah dibatalkan" in note and snapshot(old) == b_old and snapshot(new) == b_new and not journal.exists(), note)
+
+            # disk tujuan hilang di tengah rename, di proses yang sama (kabel tercabut selagi jendela progres terbuka)
+            seen: list = []
+
+            def yank(label: str) -> None:
+                seen.append(label)
+                if seen.count("rename") == 2 and label == "rename":
+                    subprocess.run(["hdiutil", "detach", "-quiet", "-force", str(disk)], capture_output=True, timeout=120)
+
+            relocate._step = yank
+            try:
+                relocate.move(relocate.plan_move(old, new))
+                got = "jalan"
+            except relocate.MoveError as e:
+                got = f"MoveError(stuck={len(e.stuck)}): {e}"
+            except Exception as e:  # noqa: BLE001
+                got = repr(e)
+            relocate._step = no_step
+            check("D3 disk tujuan hilang di tengah rename: pemindahan gagal, catatannya dibiarkan, folder lama utuh",
+                  got.startswith("MoveError(stuck=3)") and "tidak terjangkau" in got and journal.exists() and snapshot(old) == b_old, got)
+            subprocess.run(["hdiutil", "attach", "-quiet", "-nobrowse", "-mountpoint", str(disk), str(disk.parent / "img.dmg")],
+                           check=True, capture_output=True, timeout=120)
+            try:
+                note = relocate.recover(old)
+            except relocate.MoveError as e:
+                note = f"MoveError: {e}"
+            check("D3 ...disk dipasang lagi: dibatalkan, kedua folder persis seperti semula",
+                  "sudah dibatalkan" in note and snapshot(old) == b_old and snapshot(new) == b_new and not journal.exists(), note)
+
+    # D4: setelan folder baru tidak bisa disimpan -> pemindahan dikembalikan, bukan selesai dengan setelan lama
+    base = TMP / "d4"
+    relocate.JOURNAL = base / "jurnal.json"
+    old, new, (b_old, b_new), _after = fixture(base)
+    paths.store_root(s, old)
+    settings_mod.ask_move = lambda parent, plan: True
+    mode = TMP.stat().st_mode
+    os.chmod(TMP, 0o555)  # berkas setelan uji ada langsung di TMP: tidak bisa ditulis ulang
+    try:
+        s2 = QSettings("meetrec", "meetrec")  # objek sendiri: status galat QSettings menempel per objek
+        try:
+            paths.commit_root(s2, new)
+            got = "tersimpan"
+        except Exception as e:  # noqa: BLE001
+            got = f"{type(e).__name__}: {e}"
+        check("D4 setelan tidak bisa ditulis: penyimpanan melempar, nilai yang berlaku tetap folder lama",
+              got.startswith("OSError") and paths.recordings_root(s2) == old, got)
+        try:
+            ok, msg = settings_mod.change_root(None, QSettings("meetrec", "meetrec"), new)
+        except Exception as e:  # noqa: BLE001
+            ok, msg = None, repr(e)
+        check("D4 pindah saat setelan tidak bisa disimpan: dibatalkan utuh, kedua folder persis seperti semula",
+              ok is False and "setelan" in msg and snapshot(old) == b_old and snapshot(new) == b_new and not relocate.JOURNAL.exists(), msg)
+    finally:
+        os.chmod(TMP, mode)
+    expect("D4 setelah itu setelan tetap folder lama", paths.recordings_root(), old)
+
+    # D5: folder lama ada tetapi tidak bisa dibaca -> tidak boleh terbaca sebagai "kosong"
+    base = TMP / "d5"
+    old, new, (b_old, b_new), _after = fixture(base)
+    paths.store_root(s, old)
+    os.chmod(old, 0)
+    try:
+        try:
+            ok, msg = settings_mod.change_root(None, s, new)
+        except Exception as e:  # noqa: BLE001
+            ok, msg = None, repr(e)
+    finally:
+        os.chmod(old, 0o755)
+    check("D5 folder lama tidak bisa dibaca: folder tidak diganti (rekaman tidak ditinggal diam-diam)",
+          ok is False and "tidak bisa dibaca" in msg and paths.recordings_root() == old and snapshot(new) == b_new, msg)
+
+    # D6: Batal hanya berlaku sampai rename dimulai, dan jendelanya tidak mengaku membatalkan sesudah itu
+    base = TMP / "d6"
+    relocate.JOURNAL = base / "jurnal.json"
+    old, new, (b_old, b_new), _after = fixture(base)
+    calls: list = []
+    try:
+        relocate.move(relocate.plan_move(old, new), cancelled=lambda: bool(calls.append("selama")), last_chance=lambda: not calls.append("terakhir"))
+        got = "jalan"
+    except relocate.Cancelled:
+        got = "Cancelled"
+    except Exception as e:  # noqa: BLE001
+        got = repr(e)
+    check("D6 Batal di kesempatan terakhir (tepat sebelum rename): dibatalkan, tidak ada yang berubah",
+          got == "Cancelled" and calls == ["terakhir"] and snapshot(old) == b_old and snapshot(new) == b_new, f"{got} {calls}")
+    try:
+        d = settings_mod.MoveDialog(None, relocate.plan_move(old, new), s)
+        passed = d._last_chance()
+        d.reject()
+        got = (passed, d._stop, d.cancel_btn.isEnabled(), d.label.text())
+        d2 = settings_mod.MoveDialog(None, relocate.plan_move(old, new), s)
+        d2.reject()
+        got2 = (d2._last_chance(), d2.label.text())
+    except Exception as e:  # noqa: BLE001
+        got, got2 = (repr(e),), (repr(e),)
+    check("D6 jendela: Batal setelah rename dimulai tidak dicatat dan tidak mengaku membatalkan",
+          got[:3] == (False, False, False) and "tidak bisa dibatalkan" in got[3] and "Membatalkan" not in got[3], str(got))
+    check("D6 jendela: Batal sebelum itu = pemindahan dibatalkan", got2[0] is True and "Membatalkan" in got2[-1], str(got2))
+    d = d2 = None
+
+    # D11: jendela pemindahan yang sudah selesai tidak boleh menunggu pengumpul sampah (yang bisa jalan di thread kerja)
+    import gc
+    import weakref
+
+    import shiboken6
+
+    was = gc.isenabled()
+    gc.disable()
+    try:
+        d = settings_mod.MoveDialog(None, relocate.plan_move(old, new), s)
+        ran = d.run() or d.error
+        owned = [type(o).__name__ for o in d.findChildren(QObject) if shiboken6.ownedByPython(o)]
+        ref = weakref.ref(d)
+        d = None
+        got = (ran, owned, ref() is None)
+    except Exception as e:  # noqa: BLE001
+        got = (repr(e),)
+    finally:
+        gc.enable() if was else None
+    check("D11 jendela pemindahan selesai: dibebaskan di thread Qt saat itu juga, tanpa anak milik Python",
+          got == (True, [], True), f"(berhasil, anak milik Python, sudah bebas) = {got}")
+    paths.store_root(s, old)
+
+    # D7: isi folder lama berubah selagi pertanyaan terbuka -> rencana yang disetujui sudah tidak berlaku
+    base = TMP / "d7"
+    relocate.JOURNAL = base / "jurnal.json"
+    old, new, (b_old, b_new), _after = fixture(base)
+    paths.store_root(s, old)
+
+    def ask_and_add(parent, plan):
+        rec(old, "2026-06-09_09-00-00", "muncul-selagi-ditanya")  # mis. unduhan cloud selesai
+        return True
+
+    settings_mod.ask_move = ask_and_add
+    ok, msg = settings_mod.change_root(None, s, new)
+    check("D7 rekaman baru muncul selagi pertanyaan terbuka: tidak jadi pindah, diminta menekan Simpan lagi",
+          ok is False and "berubah selagi pertanyaan" in msg and paths.recordings_root() == old and snapshot(new) == b_new
+          and all((old / n).is_dir() for n in (*NAMES, "2026-06-09_09-00-00")), msg)
+    settings_mod.ask_move = real_ask
+
+    # D8: aplikasi diminta keluar selagi jendela pemindahan terbuka
+    code, out = run_driver(QUIT_DRIVER)
+    line = next((x[6:] for x in out.splitlines() if x.startswith("HASIL ")), "{}")
+    res = json.loads(line)
+    check("D8 aplikasi diminta keluar (app.quit) di tengah pemindahan: hasilnya utuh di satu sisi dan laporannya cocok",
+          code == 0 and "exc" not in res and res.get("journal") is False
+          and ((res.get("ok") is True and res.get("utuh_baru")) or (res.get("ok") is False and res.get("utuh_lama"))), f"keluar={code} {line[:160]}")
+
+    # D9: catatan pemindahan tidak bisa dihapus -> pemulihan tetap selesai, dengan pesan biasa
+    base = TMP / "d9"
+    notes = base / "catatan"
+    notes.mkdir(parents=True)
+    relocate.JOURNAL = notes / "jurnal.json"
+    old, new, (b_old, b_new), _after = fixture(base)
+    relocate.recover(old)
+    relocate._write_journal(relocate.plan_move(old, new), "salin")  # seolah proses mati saat menyalin
+    os.chmod(notes, 0o555)
+    try:
+        try:
+            got = relocate.recover(old)
+        except Exception as e:  # noqa: BLE001
+            got = repr(e)
+    finally:
+        os.chmod(notes, 0o755)
+    check("D9 catatan pemindahan tidak bisa dihapus: pemulihan selesai dengan pesan biasa, kedua folder utuh",
+          "sudah dibatalkan" in got and snapshot(old) == b_old and snapshot(new) == b_new, got)
+    relocate.recover(old)
+    check("D9 ...dan catatannya terhapus di pemulihan berikutnya", not relocate.JOURNAL.exists())
+
+    # D10: folder baru = folder lama lewat jalur lain yang tidak terlihat `samefile` (folder jaringan terpasang dua kali)
+    base = TMP / "d10"
+    relocate.JOURNAL = base / "jurnal.json"
+    old, alias = base / "lama", base / "jalur-kedua"
+    for i, n in enumerate(NAMES):
+        rec(old, n, f"lama-{i}")
+    os.symlink(old, alias)
+    before = snapshot(old)
+    real_samefile = os.path.samefile
+    os.path.samefile = lambda a, b: False
+    try:
+        try:
+            relocate.move(forced_copy(old, alias))
+            got = "jalan"
+        except Exception as e:  # noqa: BLE001
+            got = str(e)
+        seen = getattr(relocate, "aliased", lambda a, b: None)(old, alias)
+    finally:
+        os.path.samefile = real_samefile
+    check("D10 folder baru ternyata folder lama lewat jalur lain: ditolak, tidak ada rekaman yang hilang",
+          seen is True and "folder yang sama" in got and snapshot(old) == before, f"{got} | rekaman tersisa: {[p.name for p in relocate.recordings_in(old)]}")
     relocate.JOURNAL = TMP / "jurnal-utama.json"
 
 
@@ -861,6 +1260,7 @@ def main() -> int:
     pw.close()
 
     uji_pindah(app, s, QDialog, QTimer)
+    uji_temuan(app, s, QDialog, QTimer)
 
     real_after = real_settings()
     changed = sorted(k for k in set(real_before) | set(real_after) if real_before.get(k) != real_after.get(k))

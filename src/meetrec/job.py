@@ -20,6 +20,17 @@ class Job(QObject):
         self.result = None
         self._report = report
         self._thread: threading.Thread | None = None
+        self.done.connect(self._release)  # tersambung paling dulu: jalan sebelum slot pemakai
+
+    def _release(self, _err: str) -> None:
+        """Di thread Qt, setelah pekerjaan selesai: lepaskan fungsi kerjanya.
+
+        Fungsi itu hampir selalu memegang jendela pemiliknya, dan jendela memegang job ini: lingkaran yang baru
+        dibuang pengumpul sampah Python, di thread mana pun yang kebetulan memicunya. Objek Qt yang dibuang dari
+        thread kerja mematikan aplikasi (segfault di `mainThreadDeletionHandler` shiboken). Tanpa lingkaran,
+        jendelanya dibebaskan saat rujukan terakhirnya lepas, di thread Qt.
+        """
+        self.fn = None
 
     def start(self) -> None:
         self._thread = threading.Thread(target=self._run, daemon=True, name="meetrec-job")
