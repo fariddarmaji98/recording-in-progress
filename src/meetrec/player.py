@@ -911,6 +911,8 @@ class CloudCard(QFrame):
     def __init__(self, info: dict, local: bool):
         super().__init__(objectName="recCard")
         self.name = info["name"]
+        self.local = False
+        self._dl: Upload | None = None
         h = QHBoxLayout(self)
         h.setContentsMargins(10, 10, 12, 10)
         h.setSpacing(12)
@@ -934,34 +936,29 @@ class CloudCard(QFrame):
         row.addStretch(1)
         col.addLayout(row)
         h.addLayout(col, 1)
-        self.download_btn.clicked.connect(lambda: self.download_clicked.emit(self.name))
+        self.download_btn.clicked.connect(lambda: None if self.local and not (self._dl and self._dl.state in ACTIVE) else self.download_clicked.emit(self.name))
         self.set_local(local)
 
     def set_local(self, local: bool) -> None:
+        """Already on this computer: the download button becomes a green check that does nothing."""
         i = self.info
-        self._local = local
-        text = " | ".join([fmt_size(i["size"]), f"{i['files']} file"] + ([i["modified"][:10]] if i["modified"] else []))
-        self.meta_lbl.setText(text + ("  ·  sudah ada di komputer" if local else ""))
-        b = self.download_btn
-        b.setEnabled(not local)  # already here: nothing to download, so the button must not look clickable
-        if local:
-            b.set_state("done", 1.0, "Sudah ada di komputer ini")
+        self.local = local
+        self.meta_lbl.setText(" | ".join([fmt_size(i["size"]), f"{i['files']} file"] + ([i["modified"][:10]] if i["modified"] else [])))
+        self.show_download(self._dl)
 
     def show_download(self, dl: Upload | None) -> None:
+        self._dl = dl
         b = self.download_btn
-        if self._local:
+        if dl is not None and dl.state in ACTIVE:
+            pct = int(dl.progress * 100)
+            if dl.state == "running":
+                return b.set_state("running", dl.progress, f"Mengunduh {pct}% — klik untuk jeda")
+            return b.set_state("paused", dl.progress, f"Dijeda di {pct}% — klik untuk lanjut")
+        if self.local:
             return b.set_state("done", 1.0, "Sudah ada di komputer ini")
-        if dl is None or dl.state == "cancelled":
-            return b.set_state("idle")
-        pct = int(dl.progress * 100)
-        if dl.state == "running":
-            b.set_state("running", dl.progress, f"Mengunduh {pct}% — klik untuk jeda")
-        elif dl.state == "paused":
-            b.set_state("paused", dl.progress, f"Dijeda di {pct}% — klik untuk lanjut")
-        elif dl.state == "done":
-            b.set_state("done", 1.0, f"Terunduh ke {dl.folder}. Klik untuk unduh ulang (berkas yang sama dilewati)")
-        else:
-            b.set_state("error", 0.0, f"Unduh gagal: {dl.message}. Klik untuk coba lagi")
+        if dl is not None and dl.state == "error":
+            return b.set_state("error", 0.0, f"Unduh gagal: {dl.message}. Klik untuk coba lagi")
+        b.set_state("idle")
 
 
 class RecordingsWindow(QWidget):
@@ -1157,6 +1154,7 @@ class RecordingsWindow(QWidget):
             card = CloudCard(info, local=(self.root / info["name"]).exists())
             card.download_clicked.connect(self.download_recording)
             card.show_download(self.uploads.get_download(info["name"]))
+            card.set_local(card.local)
             self.cloud_box.insertWidget(self.cloud_box.count() - 1, card)
             self.cloud_cards[info["name"]] = card
         self.cloud_msg.setText("" if items else "Belum ada rekaman di tujuan ini. Unggah dari tab Local.")
