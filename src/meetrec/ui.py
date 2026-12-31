@@ -27,10 +27,10 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QFil
                                QLabel, QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QPushButton, QSlider, QVBoxLayout, QWidget)
 
 from .meetbridge import DEFAULT_PORT, MeetBridge
-from .paths import OUT_SETTING, recordings_root
+from .paths import recordings_root
 from .widgets import BUTTON_STYLE, FG, IconButton, make_icon
 from .screen import ScreenRecorder, screen_permission
-from .settings import AUDIO_RATES, VIDEO_FPS, SettingsDialog  # noqa: F401  (re-exported: ui.SettingsDialog)
+from .settings import AUDIO_RATES, VIDEO_FPS, SettingsDialog, change_root  # noqa: F401  (re-exported: ui.SettingsDialog)
 from .upload import UploadManager
 from .windows import WindowInfo, list_windows
 from .winutil import exclude_from_capture, set_close_enabled
@@ -352,6 +352,16 @@ QSlider::handle:horizontal {{ width: 14px; margin: -6px 0; border-radius: 7px; b
 """
 
 
+def _recover_move(root: Path) -> tuple[str, bool]:
+    """Bereskan pemindahan rekaman yang terputus. (pesan untuk panel, galat?) - pesan kosong = tidak ada apa-apa."""
+    from . import relocate
+
+    try:
+        return relocate.recover(root), False
+    except Exception as e:  # noqa: BLE001 - panel harus tetap terbuka; galatnya ditampilkan
+        return str(e), True
+
+
 class Panel(QWidget):
     def __init__(self):
         super().__init__(None, PANEL_FLAGS)
@@ -361,6 +371,7 @@ class Panel(QWidget):
         self.settings = QSettings("meetrec", "meetrec")
         self.uploads = UploadManager(self.settings)  # uploads outlive the windows that start them
         self.out_dir = recordings_root(self.settings)
+        self._recovered = _recover_move(self.out_dir)  # pemindahan rekaman yang terputus (aplikasi mati di tengahnya)
         self.state = "idle"  # idle | starting | recording | paused
         self._choosing = False  # the 'what to record' picker is open
         self._target: WindowInfo | None = None
@@ -554,6 +565,8 @@ class Panel(QWidget):
         self.level_timer.timeout.connect(self._push_levels)
         self.setFixedWidth(370)
         self.refresh()
+        if self._recovered[0]:
+            self.set_status(self._recovered[0], error=self._recovered[1])
         if self.settings.value("bridge_enabled", True, type=bool):
             self.bridge.start()
 
@@ -677,9 +690,12 @@ class Panel(QWidget):
     def choose_folder(self) -> None:
         d = QFileDialog.getExistingDirectory(self, "Pilih folder penyimpanan", str(self.out_dir))
         if d:
-            self.out_dir = Path(d)
-            self.settings.setValue(OUT_SETTING, d)
+            # sama dengan Simpan di Pengaturan: folder dicek, rekaman di folder lama ikut pindah (Tidak = batal ganti)
+            ok, message = change_root(self, self.settings, d, self.uploads)
+            self.out_dir = recordings_root(self.settings)
             self.refresh()
+            if message:
+                self.set_status(message, error=not ok)
 
     # --- what to record ------------------------------------------------------------------------------
     def show_picker(self) -> None:
@@ -939,7 +955,7 @@ class Panel(QWidget):
                 self.bridge.start()
             else:
                 self.bridge.stop()
-            self.set_status("Pengaturan disimpan; berlaku di rekaman berikutnya.")
+            self.set_status(dlg.moved_message or "Pengaturan disimpan; berlaku di rekaman berikutnya.")
 
     def open_player(self) -> None:
         from .player import RecordingsWindow

@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (QApplication, QComboBox, QFileDialog, QFrame, QHB
 from .job import Job
 from . import cloud
 from .fullmedia import build_full_media, is_up_to_date, timeline_start
+from . import relocate
 from .paths import DEFAULT_OUT, list_recordings, recordings_root
 from .merge import fmt_time
 from .speakerdata import display_name, load_speakers, load_transcript, set_label
@@ -70,7 +71,9 @@ class _Builder(QThread):
 
     def run(self):
         try:
-            self.done.emit("", str(build_full_media(self.folder, on_progress=self._pct)))
+            with relocate.busy(self.folder, "membuat full.mp4"):  # folder ini jangan dipindah selagi ditulisi
+                path = str(build_full_media(self.folder, on_progress=self._pct))
+            self.done.emit("", path)
         except Exception as e:
             self.done.emit(str(e), "")
 
@@ -599,9 +602,12 @@ class PlayerWindow(QWidget):
             return
         self.set_status(busy_text)
         self._ok_text = ok_text
+        folder = self.folder
+
         def guarded():
             try:
-                return fn()
+                with relocate.busy(folder, "analisis pembicara"):
+                    return fn()
             except ImportError as e:  # the transcript needs the optional faster-whisper package
                 raise RuntimeError(f'paket belum terpasang: {e}. Pasang dengan: pip install -e ".[transcribe]"') from e
 
@@ -1321,6 +1327,12 @@ def run(folder: Path | None = None) -> None:
 
     settings = QSettings("meetrec", "meetrec")
     root = recordings_root(settings)  # folder yang sama dengan panel (Pengaturan > General)
+    try:
+        note = relocate.recover(root)  # pemindahan rekaman yang terputus dibereskan sebelum daftar dibaca
+    except relocate.MoveError as e:
+        note = str(e)
+    if note:
+        print(note, file=sys.stderr)
     win = PlayerWindow(root, folder) if folder else RecordingsWindow(root, uploads=UploadManager(settings))
     win.show()
     app.exec()

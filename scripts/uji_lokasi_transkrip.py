@@ -1,11 +1,15 @@
-"""Uji terarah: lokasi penyimpanan dari Pengaturan + nama berkas transkrip dari model dan mode.
+"""Uji terarah: lokasi penyimpanan dari Pengaturan (termasuk memindah rekaman lama) + nama berkas transkrip
+dari model dan mode.
 
 Jalankan dari akar repo (butuh venv proyek, tanpa mic, tanpa server transkrip, tanpa layar):
 
     .venv/bin/python scripts/uji_lokasi_transkrip.py
 
 Yang dipakai sungguhan: kode `src/meetrec` di repo ini, jendela Qt (platform offscreen), ffmpeg bawaan
-untuk mencampur wav. Yang ditiru: server transkrip (HTTP lokal di port acak) dan perangkat rekam.
+untuk mencampur wav, dan (macOS) disk kedua berupa disk image APFS kecil yang dipasang sementara di
+folder uji untuk pemindahan lintas disk dan disk penuh. Yang ditiru: server transkrip (HTTP lokal di
+port acak) dan perangkat rekam. Gagal dan mati paksa disuntikkan di tiap langkah pemindahan
+(`relocate._step`); mati paksa dijalankan di proses anak yang keluar dengan `os._exit`.
 Setelan aplikasi dialihkan ke satu berkas .ini di folder sementara: kelas QSettings diganti sebelum
 kode meetrec dimuat, karena `QSettings("meetrec", "meetrec")` selalu memakai format asli OS dan
 mengabaikan `setDefaultFormat`. Skrip berhenti sebelum menulis apa pun kalau pengalihan itu tidak
@@ -14,8 +18,11 @@ Keluar dengan kode 1 kalau ada butir yang gagal.
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -29,6 +36,7 @@ sys.path.insert(0, str(REPO / "src"))
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 TMP = Path(tempfile.mkdtemp(prefix="meetrec-uji-")).resolve()
+sys.stdout.reconfigure(line_buffering=True)  # hasil tiap butir langsung tertulis, juga saat dialihkan ke berkas
 
 from PySide6 import QtCore  # noqa: E402
 
@@ -150,6 +158,389 @@ def names(folder: Path, pattern: str = "transcript*") -> list[str]:
     return sorted(p.name for p in Path(folder).glob(pattern))
 
 
+def snapshot(root: Path) -> dict:
+    """Seluruh isi `root`: jalur relatif -> isi berkas (folder: None). Termasuk yang tersembunyi."""
+    root, out = Path(root), {}
+    if not root.exists():
+        return out
+    for dirpath, dirnames, filenames in os.walk(root):
+        for n in dirnames:
+            out[os.path.relpath(os.path.join(dirpath, n), root) + "/"] = None
+        for n in filenames:
+            p = os.path.join(dirpath, n)
+            out[os.path.relpath(p, root)] = Path(p).read_bytes()
+    return out
+
+
+def rec(root: Path, name: str, tag: str, mb: float = 0.0) -> Path:
+    """Rekaman uji yang isinya khas (`tag`), supaya tertukar atau terpotong langsung ketahuan."""
+    d = Path(root) / name
+    (d / "sections").mkdir(parents=True)
+    (d / "meta.json").write_text(json.dumps({"tag": tag, "duration_sec": 1, "tracks": {}}), encoding="utf-8")
+    (d / "mic.wav").write_bytes(f"mic {tag} ".encode() * 3000)
+    (d / "video.mp4").write_bytes(f"video {tag} ".encode() * 5000 + (os.urandom(int(mb * 1e6)) if mb else b""))
+    (d / "sections" / "a.wav").write_bytes(f"potongan {tag}".encode())
+    (d / "transcript_small_rapi.json").write_text(json.dumps([{"text": tag}]), encoding="utf-8")
+    os.utime(d / "mic.wav", (1_700_000_000, 1_700_000_000))  # waktu ubah harus ikut pindah
+    return d
+
+
+NAMES = ("2026-06-01_09-00-00", "2026-06-02_09-00-00", "2026-06-03_09-00-00")
+CLASH = NAMES[1]  # nama yang sudah ada di folder tujuan
+
+
+def fixture(base: Path, new: Path | None = None, mb: float = 0.0):
+    """Folder lama: 3 rekaman + folder yang sedang direkam + berkas lepas. Folder baru: rekaman bernama
+    sama dengan yang kedua (isi lain) + satu rekaman lain. Mengembalikan keadaan sebelum dan yang
+    diharapkan sesudah pemindahan."""
+    old, new = base / "lama", new or base / "baru"
+    for i, n in enumerate(NAMES):
+        rec(old, n, f"lama-{i}", mb)
+    (old / "sedang-direkam").mkdir()
+    (old / "sedang-direkam" / "mic.wav").write_bytes(b"belum selesai")
+    (old / "catatan.txt").write_text("bukan rekaman", encoding="utf-8")
+    clash = rec(new, CLASH, "isi-tujuan")
+    (clash / "hanya-di-tujuan.txt").write_text("akan diganti", encoding="utf-8")
+    rec(new, "2026-05-05_09-00-00", "rekaman-lain-di-tujuan")
+    b_old, b_new = snapshot(old), snapshot(new)
+    moved = {k: v for k, v in b_old.items() if k.split("/")[0] in NAMES}
+    a_old = {k: v for k, v in b_old.items() if k not in moved}
+    a_new = {**{k: v for k, v in b_new.items() if k.split("/")[0] != CLASH}, **moved}
+    return old, new, (b_old, b_new), (a_old, a_new)
+
+
+def visible(snap: dict) -> dict:
+    return {k: v for k, v in snap.items() if not k.startswith(".")}
+
+
+KILL_DRIVER = """
+import os, sys
+sys.path.insert(0, sys.argv[1])
+from pathlib import Path
+from meetrec import relocate
+old, new, journal, marker, mode, k = Path(sys.argv[2]), Path(sys.argv[3]), Path(sys.argv[4]), Path(sys.argv[5]), sys.argv[6], int(sys.argv[7])
+relocate.JOURNAL = journal
+n = 0
+def step(label):
+    global n
+    n += 1
+    if n == k:
+        os._exit(9)   # mati paksa: tidak ada pembersihan yang sempat jalan
+relocate._step = step
+plan = relocate.plan_move(old, new)
+if mode == "salin":
+    for i in plan.items:
+        i.copy = True
+relocate.move(plan, on_committed=lambda: marker.write_text(str(new), encoding="utf-8"))
+"""
+
+
+@contextlib.contextmanager
+def second_disk(mb: int):
+    """Disk kedua sungguhan: disk image APFS kecil yang dipasang di folder sementara (macOS). None kalau tidak bisa."""
+    base = TMP / f"disk-{mb}"
+    mount = base / "mnt"
+    mount.mkdir(parents=True)
+    try:
+        subprocess.run(["hdiutil", "create", "-quiet", "-size", f"{mb}m", "-fs", "APFS", "-volname", "meetrec-uji", str(base / "img.dmg")],
+                       check=True, capture_output=True, timeout=120)
+        subprocess.run(["hdiutil", "attach", "-quiet", "-nobrowse", "-mountpoint", str(mount), str(base / "img.dmg")],
+                       check=True, capture_output=True, timeout=120)
+    except (OSError, subprocess.SubprocessError):
+        yield None
+        return
+    try:
+        yield mount
+    finally:
+        subprocess.run(["hdiutil", "detach", "-quiet", "-force", str(mount)], capture_output=True, timeout=120)
+
+
+def uji_pindah(app, s, QDialog, QTimer) -> None:
+    """C. Pemindahan rekaman: gagal, Batal, mati paksa, penggantian folder bernama sama, disk kedua."""
+    from PySide6.QtWidgets import QMessageBox
+
+    from meetrec import paths, relocate, settings as settings_mod, ui
+
+    print("\n== C. Pemindahan rekaman saat folder diganti ==")
+    no_step = relocate._step
+
+    def plan_for(old: Path, new: Path, mode: str) -> "relocate.Plan":
+        plan = relocate.plan_move(old, new)
+        if mode == "salin":  # jalur beda disk dipaksa di disk yang sama; disk kedua sungguhan diuji di C8
+            for i in plan.items:
+                i.copy = True
+        return plan
+
+    # C1: pemindahan berhasil, dua jalur
+    for mode in ("rename", "salin"):
+        base = TMP / f"c1-{mode}"
+        relocate.JOURNAL = base / "jurnal.json"
+        old, new, _before, (a_old, a_new) = fixture(base)
+        plan = plan_for(old, new, mode)
+        expect(f"C1 [{mode}] rencana: 3 rekaman, 1 menggantikan nama yang sama", (len(plan.items), plan.replaced), (3, [CLASH]))
+        mid: dict = {}
+        res = relocate.move(plan, on_committed=lambda: mid.update(
+            asli=all(i.src.exists() for i in plan.items if i.copy), sisih=plan.items[1].aside.exists()))
+        expect(f"C1 [{mode}] folder baru: 3 rekaman lama + rekaman lain; isi bernama sama diganti rekaman lama", snapshot(new), a_new)
+        expect(f"C1 [{mode}] folder lama: tinggal yang bukan rekaman (sedang direkam, berkas lepas)", snapshot(old), a_old)
+        expect(f"C1 [{mode}] hasil", (res.moved, res.replaced, res.leftovers), (list(NAMES), [CLASH], []))
+        check(f"C1 [{mode}] saat setelan disimpan: yang asli dan isi yang digantikan masih ada",
+              mid == {"asli": True, "sisih": True}, str(mid))
+        check(f"C1 [{mode}] jurnal dihapus", not relocate.JOURNAL.exists())
+        expect(f"C1 [{mode}] waktu ubah berkas ikut pindah", int((new / NAMES[0] / "mic.wav").stat().st_mtime), 1_700_000_000)
+
+    # C2: gagal disuntikkan di TIAP langkah
+    for mode in ("rename", "salin"):
+        k, intact, late, labels, bad = 0, 0, 0, [], []
+        while True:
+            k += 1
+            base = TMP / f"c2-{mode}-{k}"
+            relocate.JOURNAL = base / "jurnal.json"
+            old, new, (b_old, b_new), (a_old, a_new) = fixture(base)
+            hit: dict = {}
+
+            def step(label, k=k, hit=hit):
+                hit["n"] = hit.get("n", 0) + 1
+                if hit["n"] == k:
+                    hit["label"] = label
+                    raise OSError(5, "galat suntikan")
+
+            relocate._step = step
+            saved: list = []
+            try:
+                res = relocate.move(plan_for(old, new, mode), on_committed=lambda: saved.append(1))
+            except relocate.MoveError:
+                relocate._step = no_step
+                ok = snapshot(old) == b_old and snapshot(new) == b_new and not saved and not relocate.JOURNAL.exists()
+                intact += ok
+            else:
+                relocate._step = no_step
+                if "label" not in hit:  # k melewati langkah terakhir: jalan tanpa gangguan
+                    break
+                # gagal SETELAH pemindahan jadi (menghapus sisa): tidak ada yang hilang, sisanya dilaporkan
+                left = {p.name for p in res.leftovers}
+                extra = {k2.split("/")[0] for k2 in set(snapshot(old)) - set(a_old)} | {k2.split("/")[0] for k2 in set(snapshot(new)) - set(a_new)}
+                quiet = str(hit["label"]).startswith("jurnal")  # gagal menulis jurnal "selesai": tidak ada akibatnya
+                ok = bool(saved) and visible(snapshot(new)) == a_new and extra <= left and bool(left) != quiet \
+                    and not relocate.JOURNAL.exists()
+                late += ok
+            labels.append(hit.get("label"))
+            if not ok:
+                bad.append(f"langkah {k} ({hit.get('label')})")
+        check(f"C2 [{mode}] gagal di tiap langkah ({k - 1} titik): {intact} sebelum jadi = kedua folder persis seperti semula, "
+              f"{late} setelah jadi = semua rekaman lengkap di folder baru + sisa dilaporkan", not bad and intact + late == k - 1,
+              "titik: " + ", ".join(f"{labels.count(x)}x {x}" for x in dict.fromkeys(labels)) + (f"; GAGAL: {bad}" if bad else ""))
+
+    # C3: Batal di tengah penyalinan
+    base = TMP / "c3"
+    relocate.JOURNAL = base / "jurnal.json"
+    old, new, (b_old, b_new), _after = fixture(base)
+    ticks: list = []
+    try:
+        relocate.move(plan_for(old, new, "salin"), on_progress=lambda d, t, n: ticks.append(n), cancelled=lambda: len(ticks) >= 4)
+        got = "tidak berhenti"
+    except relocate.Cancelled:
+        got = "Cancelled"
+    expect("C3 Batal di tengah menyalin (berkas ke-5)", got, "Cancelled")
+    check("C3 setelah Batal: kedua folder persis seperti semula, tanpa salinan sementara, tanpa jurnal",
+          snapshot(old) == b_old and snapshot(new) == b_new and not relocate.JOURNAL.exists())
+
+    # C4: proses dimatikan paksa di TIAP langkah, lalu dipulihkan seperti saat aplikasi dibuka lagi
+    for mode in ("rename", "salin"):
+        k, back, forward, bad = 0, 0, 0, []
+        while True:
+            k += 1
+            base = TMP / f"c4-{mode}-{k}"
+            old, new, (b_old, b_new), (a_old, a_new) = fixture(base)
+            journal, marker = base / "jurnal.json", base / "setelan-tersimpan"
+            run = subprocess.run([sys.executable, "-c", KILL_DRIVER, str(REPO / "src"), str(old), str(new), str(journal), str(marker),
+                                  mode, str(k)], capture_output=True, text=True, timeout=120)
+            if run.returncode == 0:
+                break
+            if run.returncode != 9:
+                bad.append(f"langkah {k}: keluar {run.returncode} {run.stderr[-200:]}")
+                break
+            # sebelum pemulihan: tidak ada yang hilang, dan tidak ada rekaman setengah jadi yang tampak sebagai rekaman
+            now_old, now_new = snapshot(old), snapshot(new)
+            def has(snap, top, want_top, want):  # subpohon `top` di snap sama persis dengan `want_top` di want
+                a = {key[len(top):]: v for key, v in snap.items() if key.startswith(top + "/")}
+                b = {key[len(want_top):]: v for key, v in want.items() if key.startswith(want_top + "/")}
+                return bool(a) and a == b
+            # isi tujuan yang digantikan wajib masih ada selama setelan belum tersimpan (pemindahan belum jadi)
+            kept = all(has(now_old, n, n, b_old) or has(now_new, n, n, b_old) for n in NAMES) and \
+                (marker.exists() or has(now_new, CLASH, CLASH, b_new) or has(now_new, relocate.ASIDE + CLASH, CLASH, b_new))
+            whole = all(has(snap, d, d, b_old) or has(snap, d, d, b_new)
+                        for root, snap in ((old, now_old), (new, now_new)) for d in (p.name for p in relocate.recordings_in(root)))
+            relocate.JOURNAL = journal
+            active = Path(marker.read_text(encoding="utf-8")) if marker.exists() else old
+            note = relocate.recover(active)
+            if marker.exists():
+                ok = snapshot(old) == a_old and snapshot(new) == a_new
+                forward += ok
+            else:
+                ok = snapshot(old) == b_old and snapshot(new) == b_new
+                back += ok
+            ok = ok and kept and whole and not journal.exists() and relocate.recover(active) == ""
+            if not ok:
+                bad.append(f"langkah {k}: kept={kept} whole={whole} marker={marker.exists()} note={note!r}")
+        check(f"C4 [{mode}] mati paksa di tiap langkah ({k - 1} titik): tak ada rekaman hilang atau setengah jadi; setelah dibuka lagi "
+              f"{back} kembali persis seperti semula (setelan belum tersimpan), {forward} selesai penuh (setelan sudah tersimpan)",
+              not bad and back + forward == k - 1 and back > 0 and forward > 0, "; ".join(bad))
+
+    # C5: yang ditolak sebelum mulai
+    base = TMP / "c5"
+    relocate.JOURNAL = base / "jurnal.json"
+    old, new, (b_old, b_new), _after = fixture(base)
+    plan = plan_for(old, new, "salin")
+    plan.free_bytes = plan.copy_bytes  # tepat seukuran: kurang dari kebutuhan + cadangan
+    check("C5 ruang kosong tidak cukup: ditolak dengan angkanya", "ruang kosong di disk tujuan tidak cukup" in relocate.precheck(plan), relocate.precheck(plan))
+    with relocate.busy(old / NAMES[0], "transkrip"):
+        reason = relocate.precheck(plan_for(old, new, "rename"))
+    check("C5 transkrip masih jalan di rekaman yang akan dipindah: ditolak", "transkrip" in reason and NAMES[0] in reason, reason)
+    with relocate.busy(new / CLASH, "membuat full.mp4"):
+        reason = relocate.precheck(plan_for(old, new, "rename"))
+    check("C5 pekerjaan masih jalan di folder yang akan diganti: ditolak", "full.mp4" in reason, reason)
+    try:
+        relocate.move(plan)
+        got = "jalan"
+    except relocate.MoveError as e:
+        got = str(e)
+    check("C5 move() menolak rencana itu dan tidak mengubah apa pun", "ruang kosong" in got and snapshot(old) == b_old and snapshot(new) == b_new, got)
+    base = TMP / "c5b"
+    old, new = base / "lama", base / "baru"
+    rec(old, NAMES[0], "x")
+    new.mkdir()
+    (new / NAMES[0]).write_text("berkas, bukan folder", encoding="utf-8")
+    check("C5 nama sama di tujuan ternyata berkas: ditolak", "bukan folder" in relocate.plan_move(old, new).blocked, relocate.plan_move(old, new).blocked)
+    inner = old / NAMES[0] / "sub-baru"
+    inner.mkdir()
+    check("C5 folder baru di dalam sebuah rekaman: ditolak", "di dalam rekaman" in relocate.plan_move(old, inner).blocked, relocate.plan_move(old, inner).blocked)
+    base = TMP / "c5c"
+    old = base / "induk" / "meetrec"
+    rec(old, "meetrec", "nama rekaman = nama folder lama")
+    check("C5 rekaman bernama sama dengan folder lama, tujuan = induknya: ditolak (tidak menghapus folder lama)",
+          "menghapus folder lama" in relocate.plan_move(old, base / "induk").blocked, relocate.plan_move(old, base / "induk").blocked)
+
+    # C6: lewat jendela Pengaturan sungguhan (pertanyaan asli, jendela progres asli)
+    def click(label: str, seen: dict):
+        """Tekan tombol `label` di kotak pertanyaan yang sedang terbuka, dan catat isinya."""
+        tries = [0]
+
+        def go():
+            box = app.activeModalWidget()
+            if not isinstance(box, QMessageBox):
+                tries[0] += 1
+                return QTimer.singleShot(20, go) if tries[0] < 200 else None
+            seen.update(text=box.text(), info=box.informativeText(), buttons=[b.text() for b in box.buttons()])
+            next(b for b in box.buttons() if b.text() == label).click()
+        QTimer.singleShot(20, go)
+
+    base = TMP / "c6"
+    relocate.JOURNAL = base / "jurnal.json"
+    old, new, (b_old, b_new), (a_old, a_new) = fixture(base)
+    paths.store_root(s, old)
+
+    def simpan(folder: Path, label: str, uploads=None):
+        seen: dict = {}
+        dlg = ui.SettingsDialog(s, uploads=uploads)
+        dlg.general.out_dir.setText(str(folder))
+        click(label, seen)
+        dlg.save.click()
+        return dlg, seen
+
+    dlg, seen = simpan(new, "Tidak")
+    total = relocate.human(sum(len(v) for key, v in b_old.items() if v and key.split("/")[0] in NAMES))
+    expect("C6 pertanyaan asli", seen.get("text"), f"Pindahkan 3 rekaman ({total}) ke folder baru?")
+    expect("C6 hanya dua tombol", sorted(seen.get("buttons", [])), ["Tidak", "Ya, pindahkan"])
+    check("C6 pertanyaan menyebut nama yang isinya akan diganti", CLASH in seen.get("info", "") and "DIGANTI" in seen.get("info", ""), seen.get("info", "").replace("\n", " | "))
+    check("C6 Tidak: jendela tetap terbuka, setelan dan kedua folder tidak berubah", dlg.result() != int(QDialog.DialogCode.Accepted)
+          and paths.recordings_root() == old and snapshot(old) == b_old and snapshot(new) == b_new, dlg.general.out_hint.text())
+
+    class BusyUploads:
+        def busy(self):
+            return ["upload berjalan"]
+
+    dlg, _ = simpan(new, "Ya, pindahkan", uploads=BusyUploads())
+    check("C6 Ya saat ada upload/unduhan cloud berjalan: ditolak, tidak ada yang berubah", "upload atau unduhan cloud" in dlg.general.out_hint.text()
+          and paths.recordings_root() == old and snapshot(old) == b_old and snapshot(new) == b_new, dlg.general.out_hint.text())
+
+    def fail_at_rename(label):
+        if label == "rename" and (new / NAMES[0]).exists():  # rekaman pertama sudah pindah, yang kedua (penggantian) gagal
+            raise OSError(13, "Permission denied")
+
+    relocate._step = fail_at_rename
+    dlg, _ = simpan(new, "Ya, pindahkan")
+    relocate._step = no_step
+    check("C6 Ya, lalu gagal di tengah penggantian: jendela tetap terbuka dengan alasannya", dlg.result() != int(QDialog.DialogCode.Accepted)
+          and "Permission denied" in dlg.general.out_hint.text() and "Tidak ada rekaman yang berpindah" in dlg.general.out_hint.text(), dlg.general.out_hint.text())
+    check("C6 ...setelan tetap folder lama; kedua folder persis seperti semula (isi tujuan dikembalikan)",
+          paths.recordings_root() == old and snapshot(old) == b_old and snapshot(new) == b_new)
+    dlg, _ = simpan(new, "Ya, pindahkan")
+    check("C6 Ya tanpa gangguan: Simpan diterima, setelan = folder baru", dlg.result() == int(QDialog.DialogCode.Accepted) and paths.recordings_root() == new,
+          dlg.moved_message)
+    check("C6 ...rekaman pindah, isi bernama sama diganti rekaman dari folder lama", snapshot(old) == a_old and snapshot(new) == a_new)
+    check("C6 ...ringkasannya menyebut penggantian", "3 rekaman dipindah" in dlg.moved_message and "1 di antaranya menggantikan" in dlg.moved_message, dlg.moved_message)
+
+    # C7: aplikasi mati di tengah pemindahan, lalu panel dibuka lagi
+    base = TMP / "c7"
+    old, new, (b_old, b_new), _after = fixture(base)
+    journal = base / "jurnal.json"
+    labels: list = []
+    relocate._step = labels.append
+    relocate.JOURNAL = TMP / "c7-hitung.json"
+    probe_old, probe_new, _b, _a = fixture(TMP / "c7-hitung")
+    relocate.move(plan_for(probe_old, probe_new, "rename"))
+    relocate._step = no_step
+    k = [i for i, x in enumerate(labels, start=1) if x == "rename"][1]  # tepat sebelum rename rekaman kedua: isi tujuan sudah disisihkan
+    run = subprocess.run([sys.executable, "-c", KILL_DRIVER, str(REPO / "src"), str(old), str(new), str(journal), str(base / "m"), "rename", str(k)],
+                         capture_output=True, text=True, timeout=120)
+    check("C7 proses mati tepat di tengah penggantian (isi tujuan sudah disisihkan, rekaman lama belum masuk)",
+          run.returncode == 9 and (new / (relocate.ASIDE + CLASH)).exists() and not (new / CLASH).exists() and (new / NAMES[0]).exists(), f"keluar={run.returncode}")
+    expect("C7 daftar rekaman tidak menampilkan folder sisihan", [p.name for p, _ in paths.list_recordings(new)], ["2026-06-01_09-00-00", "2026-05-05_09-00-00"])
+    relocate.JOURNAL = journal
+    paths.store_root(s, old)
+    panel = ui.Panel()
+    check("C7 panel dibuka lagi: pemindahan terputus dibatalkan, kedua folder persis seperti semula", snapshot(old) == b_old and snapshot(new) == b_new
+          and not journal.exists(), panel.status.text())
+    check("C7 panel memberi tahu", "sudah dibatalkan" in panel.status.text(), panel.status.text())
+
+    # C8: disk kedua sungguhan (disk image APFS dipasang sementara)
+    with second_disk(96) as disk:
+        if disk is None:
+            print("LEWAT  C8 disk kedua sungguhan: hdiutil tidak tersedia di OS ini")
+        else:
+            base = TMP / "c8"
+            relocate.JOURNAL = base / "jurnal.json"
+            old, new, _before, (a_old, a_new) = fixture(base, new=disk / "rekaman")
+            plan = relocate.plan_move(old, new)
+            check("C8 folder baru di disk lain terdeteksi: semua rekaman lewat jalur salin", all(i.copy for i in plan.items),
+                  f"st_dev lama={old.stat().st_dev} baru={new.stat().st_dev}")
+            paths.store_root(s, old)
+            dlg, seen = simpan(new, "Ya, pindahkan")
+            check("C8 pertanyaan menyebut disk lain dan ruang kosongnya", "disk lain" in seen.get("info", ""), seen.get("info", "").replace("\n", " | "))
+            check("C8 pindah ke disk lain lewat jendela Pengaturan: berhasil, setelan = folder baru",
+                  dlg.result() == int(QDialog.DialogCode.Accepted) and paths.recordings_root() == new, dlg.moved_message or dlg.general.out_hint.text())
+            check("C8 isi di disk lain sama persis; folder lama tinggal yang bukan rekaman; tanpa sisa tersembunyi",
+                  snapshot(new) == a_new and snapshot(old) == a_old)
+    with second_disk(24) as disk:
+        if disk is not None:
+            base = TMP / "c8-penuh"
+            relocate.JOURNAL = base / "jurnal.json"
+            old, new, (b_old, b_new), _after = fixture(base, new=disk / "rekaman", mb=12)  # 3 x 12 MB ke disk 24 MB
+            plan = relocate.plan_move(old, new)
+            check("C8 disk tujuan terlalu kecil: ditolak sebelum menyalin, dengan angkanya", "tidak cukup" in relocate.precheck(plan), relocate.precheck(plan))
+            plan.free_bytes = 10 ** 12  # pengecekan ruang dilewati dengan sengaja: disk benar-benar penuh di tengah menyalin
+            try:
+                relocate.move(plan)
+                got = "jalan"
+            except relocate.MoveError as e:
+                got = str(e)
+            check("C8 disk penuh sungguhan di tengah menyalin: gagal dengan galat OS", "No space left" in got, got)
+            check("C8 ...folder lama utuh; disk tujuan persis seperti semula (isi bernama sama tidak tersentuh, tanpa salinan sementara)",
+                  snapshot(old) == b_old and snapshot(new) == b_new and not relocate.JOURNAL.exists())
+    relocate.JOURNAL = TMP / "jurnal-utama.json"
+
+
 def main() -> int:
     from PySide6.QtCore import QEventLoop, QSettings, QTimer
     from PySide6.QtWidgets import QApplication, QDialog
@@ -158,7 +549,9 @@ def main() -> int:
     app = QApplication.instance() or QApplication(sys.argv)
 
     import meetrec
-    from meetrec import cli, paths, player, remoteasr, settings as settings_mod, speakerdata, transcript, ui
+    from meetrec import cli, paths, player, relocate, remoteasr, settings as settings_mod, speakerdata, transcript, ui
+
+    relocate.JOURNAL = TMP / "jurnal-utama.json"  # catatan pemindahan asli (~/.meetrec) tidak disentuh
 
     check("kode yang diuji = src/ repo ini", Path(meetrec.__file__).resolve().is_relative_to(REPO), meetrec.__file__)
     # Pengaman: tidak ada satu pun tulisan sebelum terbukti semua QSettings jatuh ke folder sementara.
@@ -176,21 +569,35 @@ def main() -> int:
     s.setValue("bridge_enabled", False)  # panel uji tidak membuka port ekstensi
 
     print("\n== A. Lokasi penyimpanan ==")
+    answers: dict = {"ya": True, "plans": []}
+
+    def fake_ask(parent, plan):  # pertanyaan "Pindahkan N rekaman?" dijawab uji, bukan orang
+        answers["plans"].append(plan)
+        return answers["ya"]
+
+    real_ask, settings_mod.ask_move = settings_mod.ask_move, fake_ask
+    real_list = player.RecordingsWindow
+    player.RecordingsWindow = lambda root, **kw: real_list(root, cache_dir=TMP / "thumbs", **kw)  # cache gambar asli tidak disentuh
+
     expect("A1 setelan kosong -> folder bawaan", paths.recordings_root(), default)
-    lama, baru = TMP / "rekaman-lama", TMP / "disk lain" / "rekaman-baru"
+    lama, baru, ketiga = TMP / "rekaman-lama", TMP / "disk lain" / "rekaman-baru", TMP / "rekaman-ketiga"
     s.setValue(paths.OUT_SETTING, str(lama))
     expect("A2 setelan terisi -> folder itu (QSettings baru, bukan cache)", paths.recordings_root(), lama)
-    make_recording(lama, "2026-01-01_10-00-00", video=True)
+    r1 = make_recording(lama, "2026-01-01_10-00-00", video=True)
+    r1_before = snapshot(r1)
 
-    # A3: jendela Pengaturan menampilkan folder aktif, Simpan menulis folder baru
+    # A3: jendela Pengaturan menampilkan folder aktif; Simpan dengan folder baru bertanya, Ya = rekaman ikut pindah
     dlg = ui.SettingsDialog(s)
     expect("A3 Pengaturan > General menampilkan folder aktif", dlg.general.out_dir.text(), str(lama))
     dlg.general.out_dir.setText(str(baru))
     dlg.save.click()
-    expect("A3 Simpan diterima", dlg.result(), int(QDialog.DialogCode.Accepted))
+    expect("A3 Simpan bertanya tepat sekali, menyebut 1 rekaman", [len(p.items) for p in answers["plans"]], [1])
+    expect("A3 dijawab Ya: Simpan diterima", dlg.result(), int(QDialog.DialogCode.Accepted))
     dlg.store(s)
     expect("A3 setelah Simpan, folder aktif = folder baru", paths.recordings_root(), baru)
-    check("A3 folder baru dibuat saat Simpan", baru.is_dir(), str(baru))
+    expect("A3 rekaman lama sekarang di folder baru, isinya sama persis", snapshot(baru / r1.name), r1_before)
+    check("A3 rekaman itu tidak tertinggal di folder lama", not r1.exists(), str(r1))
+    check("A3 ringkasan untuk panel", dlg.moved_message.startswith("1 rekaman dipindah ke"), dlg.moved_message)
 
     # A4: folder yang tidak bisa dibuat ditolak, setelan lama tetap
     blok = TMP / "ini-berkas"
@@ -208,7 +615,18 @@ def main() -> int:
     dlg.save.click()
     check("A4 jalur tidak lengkap ditolak", dlg.result() != int(QDialog.DialogCode.Accepted), dlg.general.out_hint.text())
 
-    # A5: panel -> perekam, daftar rekaman, pemutar, unduhan cloud memakai folder yang sama
+    # A5: jawaban Tidak = folder tidak jadi diganti (hanya dua jawaban)
+    answers.update(ya=False, plans=[])
+    dlg = ui.SettingsDialog(s)
+    dlg.general.out_dir.setText(str(ketiga))
+    dlg.save.click()
+    check("A5 dijawab Tidak: Simpan tidak diterima, jendela tetap terbuka", dlg.result() != int(QDialog.DialogCode.Accepted)
+          and len(answers["plans"]) == 1, f"result={dlg.result()}")
+    check("A5 alasannya tampil", "Folder tidak diganti" in dlg.general.out_hint.text(), dlg.general.out_hint.text())
+    expect("A5 setelan tetap folder sebelumnya", paths.recordings_root(), baru)
+    expect("A5 rekaman tidak berpindah", (snapshot(baru / r1.name), list(ketiga.glob("*"))), (r1_before, []))
+
+    # A6: panel -> perekam, daftar rekaman, pemutar, unduhan cloud memakai folder yang sama
     seen: dict = {}
 
     class FakeSession:
@@ -228,30 +646,31 @@ def main() -> int:
 
     import meetrec.record as record_mod
     record_mod.Session, ui._Starter = FakeSession, FakeStarter
-    s.setValue(paths.OUT_SETTING, str(lama))
     panel = ui.Panel()
-    expect("A5 panel dibuka: jalur di panel = setelan", Path(panel.path_lbl.path()), lama)
+    expect("A6 panel dibuka: jalur di panel = setelan", Path(panel.path_lbl.path()), baru)
+    r2 = make_recording(baru, "2026-02-02_10-00-00", video=True)
 
     def fake_exec(self):  # user mengganti folder di Pengaturan lalu menekan Simpan
-        self.general.out_dir.setText(str(baru))
+        self.general.out_dir.setText(str(ketiga))
         self.save.click()
         return self.result()
 
-    ui.SettingsDialog.exec = fake_exec
+    answers.update(ya=True, plans=[])
+    real_exec, ui.SettingsDialog.exec = ui.SettingsDialog.exec, fake_exec
     panel.open_settings()
-    expect("A5 setelah Simpan di Pengaturan: jalur di panel = folder baru", Path(panel.path_lbl.path()), baru)
+    ui.SettingsDialog.exec = real_exec
+    expect("A6 Simpan di Pengaturan (Ya): jalur di panel = folder baru", Path(panel.path_lbl.path()), ketiga)
+    check("A6 panel menyebut jumlah yang dipindah", "2 rekaman dipindah" in panel.status.text(), panel.status.text())
     panel.start()
-    expect("A5 perekam menulis ke folder baru", seen.get("session"), baru)
+    expect("A6 perekam menulis ke folder baru", seen.get("session"), ketiga)
     panel.state, panel.session = "idle", None
-
-    make_recording(baru, "2026-02-02_10-00-00", video=True)
     panel.uploads.start_download = lambda name, root: seen.update(download=Path(root)) or ""
     panel.open_player()
     win = panel._player
-    expect("A5 daftar rekaman membaca folder baru", win.root, baru)
-    expect("A5 kartu Local = rekaman di folder baru saja", [p.name for p in win.cards], ["2026-02-02_10-00-00"])
+    expect("A6 daftar rekaman membaca folder baru", win.root, ketiga)
+    expect("A6 kartu Local = dua rekaman yang ikut pindah", sorted(p.name for p in win.cards), [r1.name, r2.name])
     win.download_recording("2026-03-03_10-00-00")
-    expect("A5 unduhan cloud masuk ke folder baru", seen.get("download"), baru)
+    expect("A6 unduhan cloud masuk ke folder baru", seen.get("download"), ketiga)
     opened: dict = {}
 
     class FakePlayerWindow:
@@ -263,16 +682,29 @@ def main() -> int:
 
     real_player = player.PlayerWindow
     player.PlayerWindow = FakePlayerWindow
-    win.open_recording(baru / "2026-02-02_10-00-00")
-    expect("A5 pemutar dibuka dengan folder induk baru", opened.get("root"), baru)
+    win.open_recording(ketiga / r2.name)
+    expect("A6 pemutar dibuka dengan folder induk baru", opened.get("root"), ketiga)
     win._player = None
     win.close()
-    check("A5 rekaman lama tidak dipindah (tetap di folder lama)", (lama / "2026-01-01_10-00-00" / "mic.wav").exists()
-          and not (baru / "2026-01-01_10-00-00").exists(), str(lama / "2026-01-01_10-00-00"))
-    expect("A5 folder lama dipilih lagi -> rekaman lama terdaftar lagi",
-           [p.name for p, _ in paths.list_recordings(lama)], ["2026-01-01_10-00-00"])
 
-    # A6: `meetrec player` dan `meetrec record` tanpa -o
+    # A7: ikon folder di panel utama = pertanyaan yang sama
+    keempat = TMP / "rekaman-keempat"
+    keempat.mkdir()
+    real_dialog, ui.QFileDialog = ui.QFileDialog, types.SimpleNamespace(getExistingDirectory=lambda *a, **kw: str(keempat))
+    answers.update(ya=False, plans=[])
+    panel.choose_folder()
+    check("A7 ikon folder panel bertanya juga (2 rekaman)", [len(p.items) for p in answers["plans"]] == [2], str(len(answers["plans"])))
+    expect("A7 dijawab Tidak: panel dan setelan tetap folder sebelumnya", (Path(panel.path_lbl.path()), paths.recordings_root()), (ketiga, ketiga))
+    check("A7 panel menyebut folder tidak diganti", "Folder tidak diganti" in panel.status.text(), panel.status.text())
+    expect("A7 rekaman tidak berpindah", sorted(p.name for p in ketiga.iterdir()), [r1.name, r2.name])
+    answers.update(ya=True, plans=[])
+    panel.choose_folder()
+    expect("A7 dijawab Ya: panel dan setelan = folder pilihan", (Path(panel.path_lbl.path()), paths.recordings_root()), (keempat, keempat))
+    expect("A7 rekaman ikut pindah", (sorted(p.name for p in keempat.iterdir()), list(ketiga.iterdir())), ([r1.name, r2.name], []))
+    ui.QFileDialog = real_dialog
+    baru = keempat  # folder aktif untuk butir berikutnya
+
+    # A8: `meetrec player` dan `meetrec record` tanpa -o
     class FakeList:
         def __init__(self, root, uploads=None):
             opened["cli_list"] = Path(root)
@@ -283,10 +715,10 @@ def main() -> int:
     player.RecordingsWindow, app_exec = FakeList, QApplication.exec
     QApplication.exec = lambda *a: 0
     player.run(None)
-    expect("A6 `meetrec player` (daftar) memakai folder Pengaturan", opened.get("cli_list"), baru)
-    player.run(baru / "2026-02-02_10-00-00")
-    expect("A6 `meetrec player <folder>` memakai folder Pengaturan sebagai induk", opened.get("root"), baru)
-    QApplication.exec, player.PlayerWindow = app_exec, real_player
+    expect("A8 `meetrec player` (daftar) memakai folder Pengaturan", opened.get("cli_list"), baru)
+    player.run(baru / r2.name)
+    expect("A8 `meetrec player <folder>` memakai folder Pengaturan sebagai induk", opened.get("root"), baru)
+    QApplication.exec, player.PlayerWindow, player.RecordingsWindow = app_exec, real_player, real_list
 
     class Stop(Exception):
         pass
@@ -302,15 +734,18 @@ def main() -> int:
             cli.cmd_record(types.SimpleNamespace(out=out, **ns))
         except Stop:
             pass
-        expect(f"A6 `meetrec record` {label}", seen.get("cli_record"), want)
+        expect(f"A8 `meetrec record` {label}", seen.get("cli_record"), want)
 
-    # A7: tombol Bawaan
+    # A9: tombol Bawaan
     dlg = settings_mod.SettingsDialog(s)
     dlg.general.out_dir.setText(str(default))
     dlg.save.click()
     dlg.store(s)
-    check("A7 folder bawaan disimpan sebagai kunci kosong", not s.contains(paths.OUT_SETTING) and paths.recordings_root() == default,
+    check("A9 folder bawaan disimpan sebagai kunci kosong", not s.contains(paths.OUT_SETTING) and paths.recordings_root() == default,
           f"contains={s.contains(paths.OUT_SETTING)} root={paths.recordings_root()}")
+    expect("A9 rekaman ikut pindah ke folder bawaan", sorted(p.name for p in default.iterdir()), [r1.name, r2.name])
+
+    settings_mod.ask_move = real_ask  # bagian C memakai kotak pertanyaan yang asli
 
     print("\n== B. Nama berkas transkrip ==")
     stem = speakerdata.transcript_stem
@@ -425,10 +860,13 @@ def main() -> int:
     expect("B7 PlayerWindow.turns = transkrip terbaru", [t["text"] for t in pw.turns], ["halo dari small verbatim=True", "baris kedua"])
     pw.close()
 
+    uji_pindah(app, s, QDialog, QTimer)
+
     real_after = real_settings()
     changed = sorted(k for k in set(real_before) | set(real_after) if real_before.get(k) != real_after.get(k))
     check("setelan meetrec asli tidak berubah", not changed, f"{len(real_after)} kunci; berubah: {changed or 'tidak ada'}")
     fake.httpd.shutdown()
+    shutil.rmtree(TMP, ignore_errors=True)
     failed = [n for ok, n in RESULTS if not ok]
     print(f"\n{len(RESULTS) - len(failed)} lulus, {len(failed)} gagal" + ("" if not failed else ":\n  " + "\n  ".join(failed)))
     return 1 if failed else 0

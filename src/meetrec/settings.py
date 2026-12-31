@@ -12,10 +12,10 @@ from PySide6.QtCore import QSettings, QSize, Qt, Signal
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout, QFrame, QHBoxLayout, QLabel, QLineEdit,
                                QInputDialog, QMessageBox, QProgressBar, QPushButton, QScrollArea, QStackedWidget, QVBoxLayout, QWidget)
 
-from . import cloud, mcpconn, upload
+from . import cloud, mcpconn, relocate, upload
 from .job import Job
 from .meetbridge import DEFAULT_PORT
-from .paths import DEFAULT_OUT, OUT_SETTING, check_root, recordings_root
+from .paths import DEFAULT_OUT, check_root, recordings_root, store_root
 from .widgets import BUTTON_STYLE, FG, SECTION_STYLE, IconButton, Section, SidebarPages, make_icon
 
 AUDIO_RATES = [(16000, "16 kHz: hemat tempat, cukup untuk suara"), (24000, "24 kHz"), (48000, "48 kHz: kualitas tertinggi")]
@@ -46,6 +46,157 @@ QScrollBar:vertical {{ background: transparent; width: 10px; margin: 2px; }}
 QScrollBar::handle:vertical {{ background: #3a4258; border-radius: 4px; min-height: 30px; }}
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
 """ + BUTTON_STYLE + SECTION_STYLE
+
+
+# --- Lokasi penyimpanan: ganti folder, rekaman lama ikut dipindah ---------------------------------------
+def ask_move(parent, plan: "relocate.Plan") -> bool:
+    """Tanya sebelum folder diganti. True = pindahkan rekaman lama ke folder baru; False (Tidak) = folder
+    tidak jadi diganti. Hanya dua jawaban: mengganti folder sambil meninggalkan rekaman tidak ditawarkan."""
+    box = QMessageBox(parent)
+    box.setIcon(QMessageBox.Icon.Question)
+    box.setWindowTitle("Lokasi penyimpanan")
+    box.setText(f"Pindahkan {len(plan.items)} rekaman ({relocate.human(plan.total_bytes)}) ke folder baru?")
+    lines = [f"Dari: {plan.old}", f"Ke: {plan.new}"]
+    if plan.copy_bytes:
+        lines.append(f"Folder baru ada di disk lain: rekaman disalin dulu ({relocate.human(plan.copy_bytes)}; ruang kosong di sana "
+                     f"{relocate.human(plan.free_bytes)}), dan yang lama baru dihapus setelah salinannya lengkap.")
+    names = plan.replaced
+    if names:
+        shown = ", ".join(names[:5]) + (f", dan {len(names) - 5} lainnya" if len(names) > 5 else "")
+        lines.append(f"{len(names)} rekaman bernama sama sudah ada di folder baru: {shown}. Isinya DIGANTI dengan rekaman dari "
+                     "folder lama; isi yang sekarang ada di folder baru dihapus permanen setelah pemindahan selesai.")
+    lines.append("Tidak = folder penyimpanan tidak jadi diganti.")
+    box.setInformativeText("\n\n".join(lines))
+    yes = box.addButton("Ya, pindahkan", QMessageBox.ButtonRole.YesRole)
+    no = box.addButton("Tidak", QMessageBox.ButtonRole.NoRole)
+    box.setDefaultButton(no)
+    box.setEscapeButton(no)
+    box.exec()
+    return box.clickedButton() is yes
+
+
+class MoveDialog(QDialog):
+    """Jendela progres pemindahan rekaman. Pekerjaannya jalan di thread sendiri (`relocate.move`);
+    Batal, Esc, atau tombol tutup = minta berhenti, dan jendela baru tertutup setelah pekerjaan benar-benar selesai."""
+
+    _progress = Signal(int, str)
+    _committed = Signal()
+
+    def __init__(self, parent, plan: "relocate.Plan", settings: QSettings):
+        super().__init__(parent)
+        self.plan, self.settings = plan, settings
+        self.result_: relocate.Result | None = None
+        self.error = ""  # "" = semua rekaman di plan sudah di folder baru
+        self._stop = False
+        self._pct = -1
+        self.setWindowTitle("Memindahkan rekaman")
+        self.setModal(True)
+        self.setStyleSheet(DIALOG_STYLE)
+        self.setMinimumWidth(420)
+        v = QVBoxLayout(self)
+        self.label = QLabel(f"Memindahkan {len(plan.items)} rekaman ke {plan.new}…")
+        self.label.setWordWrap(True)
+        self.bar = QProgressBar()
+        self.bar.setRange(0, 100 if plan.copy_bytes else 0)
+        self.cancel_btn = QPushButton("Batal")
+        self.cancel_btn.clicked.connect(self.reject)
+        row = QHBoxLayout()
+        row.addStretch(1)
+        row.addWidget(self.cancel_btn)
+        v.addWidget(self.label)
+        v.addWidget(self.bar)
+        v.addLayout(row)
+        self._progress.connect(self._show_progress)
+        # Setelan folder baru disimpan saat semua rekaman sudah di sana dan SEBELUM yang asli dihapus;
+        # thread kerja menunggu sampai itu selesai di thread Qt.
+        self._committed.connect(lambda: store_root(self.settings, self.plan.new), Qt.ConnectionType.BlockingQueuedConnection)
+        self.job = Job(self._work)
+        self.job.done.connect(self._finished)
+
+    def run(self) -> bool:
+        """Jalankan sampai selesai. True = berhasil; False = gagal atau dibatalkan (alasannya di `.error`)."""
+        self.job.start()
+        self.exec()
+        return not self.error
+
+    def _work(self) -> None:
+        def progress(done: int, total: int, name: str) -> None:
+            pct = int(done * 100 / total) if total else 100
+            if pct != self._pct:
+                self._pct = pct
+                self._progress.emit(pct, name)
+
+        try:
+            self.result_ = relocate.move(self.plan, on_progress=progress, cancelled=lambda: self._stop,
+                                         on_committed=self._committed.emit)
+        except relocate.Cancelled:
+            self.error = "pemindahan dibatalkan. Tidak ada rekaman yang berpindah; folder lama tetap dipakai."
+        except relocate.MoveError as e:
+            self.error = str(e) if e.stuck else f"{e} Tidak ada rekaman yang berpindah; folder lama tetap dipakai."
+        except Exception as e:  # noqa: BLE001 - galat tak terduga: `move` sudah mengembalikan semuanya sebelum melempar
+            self.error = f"pemindahan gagal: {e}. Tidak ada rekaman yang berpindah; folder lama tetap dipakai."
+
+    def _show_progress(self, pct: int, name: str) -> None:
+        self.bar.setValue(pct)
+        self.label.setText(f"Menyalin {name} ke {self.plan.new}…")
+
+    def _finished(self, err: str) -> None:
+        if err and not self.error:  # galat tak terduga di luar MoveError
+            self.error = f"pemindahan gagal: {err}"
+        super().done(int(QDialog.DialogCode.Rejected if self.error else QDialog.DialogCode.Accepted))
+
+    def reject(self) -> None:
+        self._stop = True
+        self.cancel_btn.setEnabled(False)
+        self.label.setText("Membatalkan… salinan sementara dibuang.")
+
+
+def change_root(parent, settings: QSettings, new, uploads=None) -> tuple[bool, str]:
+    """Ganti folder induk rekaman ke `new`. Rekaman di folder lama ikut dipindah, setelah ditanya.
+
+    (True, pesan) = `new` sekarang berlaku dan sudah disimpan; pesan (boleh kosong) merangkum yang dipindah.
+    (False, alasan) = tidak ada yang berubah: folder ditolak, pertanyaan pindah dijawab Tidak, atau
+    pemindahan gagal / dibatalkan.
+    """
+    err = check_root(new)
+    if err:
+        return False, f"Lokasi penyimpanan ditolak: {err}"
+    old, new = recordings_root(settings), Path(str(new).strip()).expanduser()
+    if relocate.same_folder(old, new):
+        store_root(settings, new)
+        return True, ""
+    try:
+        relocate.recover(old)  # pemindahan lama yang terputus dibereskan dulu, supaya hitungannya benar
+        plan = relocate.plan_move(old, new)
+    except relocate.MoveError as e:
+        return False, f"Folder tidak diganti: {e}"
+    except OSError as e:
+        return False, f"Folder tidak diganti: folder lama tidak bisa dibaca ({e.strerror or e})"
+    if not plan.items:
+        store_root(settings, new)
+        return True, ""
+    if plan.blocked:
+        return False, f"Folder tidak diganti: {plan.blocked}"
+    if not ask_move(parent, plan):
+        return False, f"Folder tidak diganti: {len(plan.items)} rekaman di folder lama tidak dipindahkan (dijawab Tidak)."
+    if uploads is not None and uploads.busy():
+        return False, ("Folder tidak diganti: masih ada upload atau unduhan cloud yang berjalan. "
+                       "Tunggu sampai selesai (atau batalkan), lalu coba lagi.")
+    reason = relocate.precheck(plan)
+    if reason:
+        return False, f"Folder tidak diganti: {reason}"
+    dlg = MoveDialog(parent, plan, settings)
+    if not dlg.run():
+        return False, f"Folder tidak diganti: {dlg.error}"
+    res = dlg.result_
+    message = f"{len(res.moved)} rekaman dipindah ke {new}."
+    if res.replaced:
+        message += f" {len(res.replaced)} di antaranya menggantikan isi folder bernama sama."
+    if res.leftovers:
+        message += (" Sisa yang tidak bisa dihapus (rekamannya sudah lengkap di folder baru): "
+                    + ", ".join(str(p) for p in res.leftovers) + ".")
+    store_root(settings, new)
+    return True, message
 
 
 # --- General -----------------------------------------------------------------------------------------
@@ -105,8 +256,9 @@ class GeneralPage(QWidget):
         self.video.toggled.connect(self.fps.setEnabled)
         self.fps.setEnabled(self.video.isChecked())
 
-    OUT_HINT = ("Rekaman baru, daftar rekaman, pemutar, dan unduhan cloud memakai folder ini. Rekaman yang sudah ada "
-                "tidak dipindah: tetap di folder lama dan muncul lagi di daftar kalau folder itu dipilih kembali.")
+    OUT_HINT = ("Rekaman baru, daftar rekaman, pemutar, dan unduhan cloud memakai folder ini. Kalau folder diganti dan "
+                "folder lama berisi rekaman, saat Simpan ditanya dulu: Ya = rekaman dipindahkan ke folder baru, "
+                "Tidak = folder tidak jadi diganti.")
 
     def pick_out_dir(self) -> None:
         d = QFileDialog.getExistingDirectory(self, "Pilih folder penyimpanan", self.out_dir.text().strip() or str(DEFAULT_OUT))
@@ -114,8 +266,8 @@ class GeneralPage(QWidget):
             self.out_dir.setText(d)
 
     def say_out_dir(self, error: str = "") -> None:
-        """Teks di bawah kolom: penjelasan biasa, atau (merah) kenapa folder ditolak saat Simpan."""
-        self.out_hint.setText(f'<span style="color:#ff6b6b">Lokasi penyimpanan ditolak: {error}</span>' if error else self.OUT_HINT)
+        """Teks di bawah kolom: penjelasan biasa, atau (merah) kenapa Simpan tidak mengganti folder."""
+        self.out_hint.setText(f'<span style="color:#ff6b6b">{error}</span>' if error else self.OUT_HINT)
 
 
 # --- Cloud -------------------------------------------------------------------------------------------
@@ -767,6 +919,8 @@ class SettingsDialog(QDialog):
         self.setStyleSheet(DIALOG_STYLE)
         self.resize(780, 540)
         self.setMinimumSize(640, 420)
+        self._settings, self._uploads = settings, uploads
+        self.moved_message = ""  # ringkasan pemindahan rekaman saat Simpan (kosong: tidak ada yang dipindah)
         self.general = GeneralPage(settings, token, port)
         self.cloud = CloudPage(settings, uploads)
         self.mcp = McpPage(settings)
@@ -830,13 +984,15 @@ class SettingsDialog(QDialog):
         super().reject()
 
     def accept(self) -> None:
-        """Simpan. Folder penyimpanan yang tidak bisa dibuat atau ditulisi ditolak di sini: jendela tetap
-        terbuka di General dengan alasannya, dan tidak ada setelan yang berubah."""
-        err = check_root(self.out_dir.text())
-        if err:
+        """Simpan. Folder penyimpanan diganti di sini (`change_root`): folder yang tidak bisa dipakai, pertanyaan
+        pindah yang dijawab Tidak, dan pemindahan rekaman yang gagal atau dibatalkan = jendela tetap terbuka di
+        General dengan alasannya, dan tidak ada setelan yang berubah."""
+        ok, message = change_root(self, self._settings, self.out_dir.text(), self._uploads)
+        if not ok:
             self.tabs.set_page(0)
-            self.general.say_out_dir(err)
+            self.general.say_out_dir(message)
             return
+        self.moved_message = message
         super().accept()
 
     def done(self, result: int) -> None:
@@ -844,11 +1000,7 @@ class SettingsDialog(QDialog):
         super().done(result)
 
     def store(self, settings: QSettings) -> None:
-        root = Path(self.out_dir.text().strip()).expanduser()
-        if root == DEFAULT_OUT:
-            settings.remove(OUT_SETTING)  # bawaan = kunci kosong, jadi tetap mengikuti DEFAULT_OUT
-        else:
-            settings.setValue(OUT_SETTING, str(root))
+        store_root(settings, self.out_dir.text())  # sudah ditulis `accept`; di sini untuk pemanggil yang memberi QSettings lain
         settings.setValue("record_video", self.video.isChecked())
         settings.setValue("video_fps", self.fps.currentData())
         settings.setValue("audio_rate", self.rate.currentData())

@@ -24,6 +24,16 @@ def recordings_root(settings=None) -> Path:
     return Path(value).expanduser() if value else DEFAULT_OUT
 
 
+def store_root(settings, path) -> None:
+    """Simpan folder induk rekaman. Folder bawaan = kunci dihapus, jadi tetap mengikuti `DEFAULT_OUT`."""
+    root = Path(str(path).strip()).expanduser()
+    if root == DEFAULT_OUT:
+        settings.remove(OUT_SETTING)
+    else:
+        settings.setValue(OUT_SETTING, str(root))
+    settings.sync()
+
+
 def check_root(path) -> str:
     """"" kalau `path` bisa dipakai sebagai folder induk rekaman, selain itu alasannya.
 
@@ -52,7 +62,8 @@ def list_recordings(root: Path = DEFAULT_OUT) -> list[tuple[Path, str]]:
     out: list[tuple[Path, str]] = []
     if not root.exists():
         return out
-    for d in sorted((p for p in root.iterdir() if p.is_dir()), reverse=True):
+    # nama berawalan titik = folder sementara pemindahan (relocate.py), bukan rekaman
+    for d in sorted((p for p in root.iterdir() if p.is_dir() and not p.name.startswith(".")), reverse=True):
         if not ((d / "video.mp4").exists() and (d / "meta.json").exists()):
             continue
         try:

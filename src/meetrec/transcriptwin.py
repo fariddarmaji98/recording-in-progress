@@ -185,6 +185,12 @@ class TranskripWindow(QDialog):
         self.job.start()
 
     def _work(self, lang: str | None, choice: dict) -> None:
+        from . import relocate
+
+        with relocate.busy(self.folder, "transkrip"):  # folder ini jangan dipindah selagi transkrip ditulis
+            self._transcribe(lang, choice)
+
+    def _transcribe(self, lang: str | None, choice: dict) -> None:
         from . import remoteasr
         from .transcript import build_transcript
 

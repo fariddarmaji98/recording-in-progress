@@ -67,7 +67,23 @@ Kolom jalur bisa diketik, dipilih lewat **Pilih…**, atau dikembalikan dengan *
 
 - Satu setelan (`out_dir` di setelan aplikasi) dipakai semua bagian: perekam, daftar rekaman (tab Local), player, unduhan dari tab Cloud, `meetrec player`, dan `meetrec record` tanpa `-o`. Ikon folder di panel utama mengubah setelan yang sama.
 - Saat Simpan, folder dibuat bila belum ada lalu dicoba ditulisi. Jalur yang tidak lengkap, tidak bisa dibuat, atau tidak bisa ditulisi **ditolak**: alasannya tampil merah di bawah kolom, jendela tetap terbuka, setelan lama tetap berlaku.
-- **Rekaman yang sudah ada tidak dipindah.** Rekaman lama tetap di folder lama; daftar hanya menampilkan isi folder yang sedang dipilih. Pilih lagi folder lama untuk melihatnya, atau pindahkan foldernya sendiri lewat Finder/Explorer.
+
+**Rekaman lama ikut pindah.** Kalau folder diganti dan folder lama berisi rekaman, muncul pertanyaan **"Pindahkan N rekaman (ukuran) ke folder baru?"** dengan dua jawaban. Pertanyaan yang sama muncul saat folder diganti lewat ikon folder di panel utama.
+
+| Jawaban | Akibat |
+|---|---|
+| **Ya, pindahkan** | Rekaman dipindah, lalu folder baru berlaku. Jendela progres dengan tombol **Batal** tampil selama pemindahan. |
+| **Tidak** | Folder penyimpanan **tidak jadi diganti**; setelan tetap folder lama dan tidak ada rekaman yang berpindah. Mengganti folder sambil meninggalkan rekaman tidak ditawarkan. |
+
+- **Yang dihitung rekaman:** subfolder langsung di folder lama yang punya `meta.json` (ditulis saat Stop). Folder tanpa `meta.json` (sedang direkam, sisa crash, bukan rekaman) dan berkas lepas tidak disentuh.
+- **Nama yang sama sudah ada di folder baru:** rekaman dari folder lama yang dipakai. Folder bernama sama di tujuan tetap memakai nama itu dan **seluruh isinya diganti** dengan rekaman yang dipindahkan; isi yang digantikan dihapus permanen (bukan ke Sampah), tanpa digabung per berkas. Jumlah dan nama rekaman yang isinya akan diganti disebut di pertanyaan sebelum pindah.
+- **Semua atau tidak sama sekali.** Pemindahan yang gagal atau dibatalkan tidak mengubah apa pun: kedua folder kembali persis seperti sebelum dimulai (termasuk isi folder bernama sama di tujuan), setelan tetap folder lama, dan alasannya tampil merah di bawah kolom.
+  - Disk yang sama: tiap folder rekaman di-rename. Gagal di tengah: yang sudah di-rename dikembalikan.
+  - Disk lain: semua rekaman **disalin dulu** ke nama sementara tersembunyi di folder baru (`.pindah-<nama>.part`), tiap berkas di-`fsync` dan ukurannya dicocokkan dengan aslinya; waktu ubah berkas ikut disalin. Baru setelah semuanya lengkap, nama sementara di-rename ke nama akhir. Yang asli dihapus paling akhir, setelah setelan folder baru tersimpan.
+  - Isi yang digantikan disisihkan dulu (`.diganti-<nama>`) dan baru dibuang setelah seluruh pemindahan jadi.
+- **Ditolak sebelum mulai** (tidak ada yang berubah): ruang kosong di disk tujuan kurang dari ukuran yang harus disalin + 64 MB (angkanya disebut); ada upload atau unduhan cloud yang berjalan; ada transkrip, analisis pembicara, atau pembuatan `full.mp4` yang masih menulis ke rekaman yang akan dipindah atau diganti; nama yang sama di tujuan ternyata berkas, bukan folder; folder baru ada di dalam sebuah rekaman.
+- **Aplikasi mati di tengah pemindahan** (crash, listrik padam, kill): tiap langkah dicatat di `~/.meetrec/pindah-jurnal.json`. Saat aplikasi dibuka lagi (panel atau `meetrec player`), pemindahan yang terputus dibereskan dan panel memberi tahu: kalau setelan folder baru belum tersimpan, semuanya **dikembalikan** ke folder lama; kalau sudah tersimpan, sisanya (yang asli dan isi yang digantikan) dibuang. Folder sementara tidak pernah tampil sebagai rekaman di daftar.
+- Sisa yang tidak bisa dihapus setelah pemindahan jadi (mis. izin berkas) tidak membatalkan apa pun: rekamannya sudah lengkap di folder baru, dan jalur sisanya disebut di pesan.
 
 **Server MCP.** Halaman MCP menyambungkan meetrec ke server MCP milik project lain (sekarang satu: `ultraman-transkrip` di `http://127.0.0.1:8100/mcp`). meetrec **hanya menyambung** — servernya dijalankan project pemiliknya sendiri, tombol Sambung tidak menyalakannya.
 
@@ -198,7 +214,7 @@ Linux: butuh `libpulse` (PulseAudio atau `pipewire-pulse`). macOS: izinkan **Mic
 
 | Keadaan | Isi panel |
 |---|---|
-| Awal | dua section, atas-bawah. **Atas:** ikon folder + jalur penyimpanan **lengkap** (klik ikon atau teksnya untuk ganti folder; sama dengan **Lokasi penyimpanan** di Pengaturan > General). **Bawah:** **▶ mulai** · **daftar rekaman / player** · **⚙ pengaturan**. Tombol tutup dan minimize ada di bilah judul jendela bawaan sistem (bukan tombol buatan sendiri). |
+| Awal | dua section, atas-bawah. **Atas:** ikon folder + jalur penyimpanan **lengkap** (klik ikon atau teksnya untuk ganti folder; sama dengan **Lokasi penyimpanan** di Pengaturan > General, termasuk pertanyaan memindah rekaman lama). **Bawah:** **▶ mulai** · **daftar rekaman / player** · **⚙ pengaturan**. Tombol tutup dan minimize ada di bilah judul jendela bawaan sistem (bukan tombol buatan sendiri). |
 | Klik ▶ | pilihan **Layar penuh** atau **Aplikasi** (daftar jendela yang terbuka; Zoom, Meet, Teams, dan sejenisnya diurutkan paling atas). Klik dua kali atau pilih lalu **Mulai rekam aplikasi ini**. Tidak ada tombol tutup sendiri di halaman ini; close bawaan jendela = kembali ke halaman awal. |
 | Merekam | menit berjalan · **Gambar** · **Jeda** · **Stop**. Tombol close bawaan dinonaktifkan dan jendela menolak ditutup (muncul petunjuk); minimize tetap bisa. |
 | Mode gambar | + pensil / teks · 6 warna · ketebalan · urungkan · **simpan** · **hapus** |
@@ -257,7 +273,7 @@ Format: WAV 16 kHz mono 16-bit (`--rate` untuk mengubah). `meta.json` menyimpan 
 
 Uji tanpa rekam: `testdata/` (suara TTS sintetis, kebenaran di `testdata/truth.md`).
 
-Uji terarah lokasi penyimpanan + nama berkas transkrip (tanpa mic, tanpa server transkrip; setelan aplikasi yang asli tidak disentuh):
+Uji terarah lokasi penyimpanan, pemindahan rekaman, dan nama berkas transkrip (tanpa mic, tanpa server transkrip; setelan dan catatan pemindahan yang asli tidak disentuh). Pemindahan diuji dengan gagal dan mati paksa di tiap langkah, Batal di tengah menyalin, dan (macOS) disk kedua sungguhan berupa disk image kecil yang dipasang sementara:
 
 ```bash
 .venv/bin/python scripts/uji_lokasi_transkrip.py
