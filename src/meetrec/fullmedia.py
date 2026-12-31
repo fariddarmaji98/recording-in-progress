@@ -39,7 +39,7 @@ def is_up_to_date(folder: Path, out_name: str = "full.mp4") -> bool:
 def timeline_start(folder: Path) -> float:
     """Recording-timeline second that is second 0 of full.mp4 (the earliest track start).
 
-    Speaker times (speakers.json, transcript.json) are on the recording timeline, so a position in the
+    Speaker times (speakers.json, transcript_*.json) are on the recording timeline, so a position in the
     player maps to timeline = position + timeline_start()."""
     folder = Path(folder)
     meta_file = folder / "meta.json"

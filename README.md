@@ -18,9 +18,22 @@ potong per pembicara per section, generate full media, video player.
 | Daftar rekaman + player | Tombol daftar di panel (atau `meetrec player`) membuka jendela sempit berisi **kartu** yang bisa digulir. Kartu: gambar dengan ikon play, nama, ukuran \| durasi \| tipe, tombol **folder**, **hapus** (dipindah ke Sampah, dengan konfirmasi), dan **buat video final**. Klik kartu membuka player (`full.mp4`): pilih track audio **Mix / Mic (Me) / System (Remote)**, kecepatan 0.5×–2×, seek, spasi = putar/jeda, ←/→ = ±5 detik. Panel utama disembunyikan selama daftar atau player terbuka, dan muncul lagi saat ditutup. Gambar kartu di-cache di `~/.meetrec/thumbs` (bukan di folder rekaman). |
 | Timeline `speakers.json` | `sherpa-onnx` (pyannote segmentation-3.0). Segmen pembicara berbeda boleh tumpang tindih; zona overlap dicatat. |
 | Potong per orang `sections/` | Satu wav per pembicara per section + satu klip campuran per zona overlap. |
-| Transkrip `transcript.json` / `.md` | ASR-nya milik repo `ultraman-transkrip` lewat HTTP (alamatnya diambil dari env `MEETREC_TRANSKRIP_URL`; kalau kosong, dari host URL MCP di Pengaturan > MCP dengan port 8000, mis. `http://100.101.14.66:8100/mcp` menjadi `http://100.101.14.66:8000/api`, jadi server di mesin lain lewat Tailscale ikut terbaca; kalau keduanya kosong, `http://127.0.0.1:8000/api`); faster-whisper lokal hanya cadangan saat backend itu mati dan paket opsionalnya terpasang. **Tanpa diarization**: `mic.wav` langsung jadi teks "Me", `system.wav` jadi teks "Remote". `transcript.md` satu baris per giliran dengan bentuk `<menit>.<detik>: teks`; kalau dua sisi bicara bersamaan, keduanya muncul sebagai dua baris dengan menit yang sama — tidak ada yang ditebak. Waktu kedua track diselaraskan lewat `meta.json`. |
+| Transkrip `transcript_<model>_<mode>.json` / `.md` | ASR-nya milik repo `ultraman-transkrip` lewat HTTP (alamatnya diambil dari env `MEETREC_TRANSKRIP_URL`; kalau kosong, dari host URL MCP di Pengaturan > MCP dengan port 8000, mis. `http://100.101.14.66:8100/mcp` menjadi `http://100.101.14.66:8000/api`, jadi server di mesin lain lewat Tailscale ikut terbaca; kalau keduanya kosong, `http://127.0.0.1:8000/api`); faster-whisper lokal hanya cadangan saat backend itu mati dan paket opsionalnya terpasang. **Tanpa diarization**: `mic.wav` langsung jadi teks "Me", `system.wav` jadi teks "Remote". Berkas `.md` satu baris per giliran dengan bentuk `<menit>.<detik>: teks`; kalau dua sisi bicara bersamaan, keduanya muncul sebagai dua baris dengan menit yang sama — tidak ada yang ditebak. Waktu kedua track diselaraskan lewat `meta.json`. |
 
 **Buat transkrip** membuka **jendela sendiri** — player tetap terbuka dan bisa diputar selagi proses jalan. Jendela itu belum mengirim apa pun saat dibuka: isinya setelan **Bahasa** dan **Mesin** (pilihan mesin: `Server transkrip — <model>` atau `faster-whisper lokal`), centang **Apa adanya — jangan buang kata**, tombol **Mulai**, **progress bar**, satu baris fase, dan kotak log monospace yang bisa digulir berisi langkah dari server (unggah, antrean, ekstrak audio 16 kHz, ASR mulai, persentase, jumlah segmen, selesai/gagal). Menutup jendela tidak menghentikan pekerjaan — hasilnya dibaca player saat dimuat ulang. Langkahnya datang dari `GET /api/recordings/{id}/progress?since=N` di repo transkrip (poll 0,5 detik, kursor `seq` supaya tidak ada baris dobel).
+
+**Nama berkas transkrip** diturunkan dari mesin dan cara yang menghasilkannya: `transcript_<model>_<mode>.json` dan `.md` di folder rekaman.
+
+| Bagian | Isi |
+|---|---|
+| `<model>` | Id model yang dipakai, huruf kecil; apa pun selain huruf, angka, dan titik menjadi `-`. Server: model yang dilaporkan server saat pekerjaan dikirim (`GET /api/config`). Mesin di komputer ini: `lokal-<model>`. Server tidak menyebut modelnya: `server`. |
+| `<mode>` | `apa-adanya` bila centang **Apa adanya** aktif, `rapi` bila tidak (VAD aktif). Mesin lokal selalu `rapi` (jalur itu selalu memakai VAD). Provider server yang tidak membaca setelan itu (Groq): bagian mode tidak ditulis. |
+
+Contoh: `transcript_large-v3-turbo_apa-adanya.md`, `transcript_large-v3-turbo_rapi.md`, `transcript_cahya-faster-whisper-medium-id_rapi.md`, `transcript_lokal-small_rapi.md`, `transcript_whisper-large-v3-turbo.md` (Groq).
+
+- Model atau mode lain = berkas baru; hasil sebelumnya tetap ada. Pasangan model + mode yang sama dijalankan lagi = berkasnya sendiri ditimpa.
+- Player menampilkan transkrip yang **paling baru ditulis** (waktu ubah berkas `.json`). Berkas terbaru yang rusak dilewati, lalu dipakai berkas berikutnya yang bisa dibaca.
+- Rekaman lama yang hanya punya `transcript.json` / `transcript.md` tetap terbaca. Berkas lama itu tidak diganti nama, tidak ditimpa, dan tidak dihapus (berkas lama tidak mencatat model dan mode-nya); versi ini tidak lagi menulis nama itu.
 
 Semua orang di Meet/Zoom datang ke perangkatmu sebagai **satu aliran suara**, jadi pemisahan antar peserta remote hanya
 lewat diarization. Di zona overlap antar peserta remote, potongan masing-masing orang masih berisi dua suara
@@ -28,9 +41,10 @@ lewat diarization. Di zona overlap antar peserta remote, potongan masing-masing 
 Pakai headphone supaya suara lawan bicara tidak ikut masuk `mic.wav`.
 
 **Ekspor transkrip.** Tombol **Ekspor…** di player menyimpan transkrip ke berkas pilihanmu; formatnya ikut
-ekstensi: `.md` (`<menit>.<detik>: teks`, sama dengan `transcript.md`), `.txt` (teks saja), atau `.srt`
-(subtitle dengan waktu per baris, siap diunggah ke YouTube/editor video). Sumbernya `transcript.json`,
-jadi baris yang sudah ada di layar itulah yang ditulis — tanpa memanggil ASR ulang.
+ekstensi: `.md` (`<menit>.<detik>: teks`, sama dengan berkas `.md` di folder rekaman), `.txt` (teks saja), atau `.srt`
+(subtitle dengan waktu per baris, siap diunggah ke YouTube/editor video). Sumbernya berkas `.json` transkrip yang sedang tampil,
+jadi baris yang sudah ada di layar itulah yang ditulis — tanpa memanggil ASR ulang. Nama yang ditawarkan = nama transkrip itu
+(mis. `transcript_large-v3-turbo_rapi.md`; rekaman lama: `transcript.md`).
 
 **Kalau `full.mp4` gagal dibuat.** Player tidak mati di situ: video asli diputar tanpa suara dan suaranya
 diambil dari `mix.wav` yang dicampur dari `mic.wav` + `system.wav` (detik-an, bukan menit). Pilihan track
@@ -44,9 +58,16 @@ Tombol ⚙ membuka jendela Pengaturan dengan **menu di kiri** (sidebar) dan hala
 
 | Menu | Isi |
 |---|---|
-| **General** | Rekam layar, FPS video, kualitas audio, ekstensi Chrome (kode + port). Disimpan dengan tombol **Simpan**. |
+| **General** | **Lokasi penyimpanan**, rekam layar, FPS video, kualitas audio, ekstensi Chrome (kode + port). Disimpan dengan tombol **Simpan**. |
 | **Cloud** | Dua section, langsung berlaku (tidak lewat Simpan): **Setup rclone** dan **Login platform penyimpanan cloud**. |
 | **MCP** | Daftar server MCP yang bisa disambungkan beserta **URL** dan **Key** per server, dengan tombol sambung / putus / restart. |
+
+**Lokasi penyimpanan.** Folder induk rekaman; tiap rekaman menjadi satu subfolder `<tanggal>_<jam>` di dalamnya. Bawaan `~/Recordings/meetrec`.
+Kolom jalur bisa diketik, dipilih lewat **Pilih…**, atau dikembalikan dengan **Bawaan**. Berlaku saat **Simpan**, tanpa membuka ulang aplikasi.
+
+- Satu setelan (`out_dir` di setelan aplikasi) dipakai semua bagian: perekam, daftar rekaman (tab Local), player, unduhan dari tab Cloud, `meetrec player`, dan `meetrec record` tanpa `-o`. Ikon folder di panel utama mengubah setelan yang sama.
+- Saat Simpan, folder dibuat bila belum ada lalu dicoba ditulisi. Jalur yang tidak lengkap, tidak bisa dibuat, atau tidak bisa ditulisi **ditolak**: alasannya tampil merah di bawah kolom, jendela tetap terbuka, setelan lama tetap berlaku.
+- **Rekaman yang sudah ada tidak dipindah.** Rekaman lama tetap di folder lama; daftar hanya menampilkan isi folder yang sedang dipilih. Pilih lagi folder lama untuk melihatnya, atau pindahkan foldernya sendiri lewat Finder/Explorer.
 
 **Server MCP.** Halaman MCP menyambungkan meetrec ke server MCP milik project lain (sekarang satu: `ultraman-transkrip` di `http://127.0.0.1:8100/mcp`). meetrec **hanya menyambung** — servernya dijalankan project pemiliknya sendiri, tombol Sambung tidak menyalakannya.
 
@@ -177,13 +198,13 @@ Linux: butuh `libpulse` (PulseAudio atau `pipewire-pulse`). macOS: izinkan **Mic
 
 | Keadaan | Isi panel |
 |---|---|
-| Awal | dua section, atas-bawah. **Atas:** ikon folder + jalur penyimpanan **lengkap** (klik ikon atau teksnya untuk ganti folder). **Bawah:** **▶ mulai** · **daftar rekaman / player** · **⚙ pengaturan**. Tombol tutup dan minimize ada di bilah judul jendela bawaan sistem (bukan tombol buatan sendiri). |
+| Awal | dua section, atas-bawah. **Atas:** ikon folder + jalur penyimpanan **lengkap** (klik ikon atau teksnya untuk ganti folder; sama dengan **Lokasi penyimpanan** di Pengaturan > General). **Bawah:** **▶ mulai** · **daftar rekaman / player** · **⚙ pengaturan**. Tombol tutup dan minimize ada di bilah judul jendela bawaan sistem (bukan tombol buatan sendiri). |
 | Klik ▶ | pilihan **Layar penuh** atau **Aplikasi** (daftar jendela yang terbuka; Zoom, Meet, Teams, dan sejenisnya diurutkan paling atas). Klik dua kali atau pilih lalu **Mulai rekam aplikasi ini**. Tidak ada tombol tutup sendiri di halaman ini; close bawaan jendela = kembali ke halaman awal. |
 | Merekam | menit berjalan · **Gambar** · **Jeda** · **Stop**. Tombol close bawaan dinonaktifkan dan jendela menolak ditutup (muncul petunjuk); minimize tetap bisa. |
 | Mode gambar | + pensil / teks · 6 warna · ketebalan · urungkan · **simpan** · **hapus** |
 
 - **Tombol:** semua tombol ikon adalah satu komponen (`IconButton`): persegi, ukuran sama persis (satu konstanta `IconButton.SIZE`), warna lewat `tone` (hijau/merah/biasa).
-- **Pengaturan (⚙):** rekam layar on/off, FPS video (4/8/15/30), kualitas audio (16/24/48 kHz). Disimpan, berlaku di rekaman berikutnya.
+- **Pengaturan (⚙):** lokasi penyimpanan, rekam layar on/off, FPS video (4/8/15/30), kualitas audio (16/24/48 kHz). Disimpan, berlaku di rekaman berikutnya.
 - **Level suara:** garis bergelombang di bawah tombol saat merekam: **hijau = mikrofon, biru = suara sistem**. Kalau garis biru datar saat ada suara diputar, audio sistem tidak masuk. Garis ini hanya muncul saat merekam.
 - **Rekam aplikasi:** video dipotong ke persegi panjang jendela itu dan mengikutinya kalau dipindah (ukuran video tetap sama seperti saat mulai; kalau jendela diubah ukurannya, gambar ikut diskalakan). Jendela harus tetap terlihat di depan: yang menutupinya ikut terekam. **Audio tetap seluruh suara sistem + mic**, bukan audio per aplikasi.
   macOS: daftar jendela lewat Quartz (judul jendela butuh izin Screen Recording). Windows: Win32 (ctypes). Linux: X11 lewat `python-xlib`; di Wayland daftar jendela tidak tersedia, pakai Layar penuh.
@@ -220,12 +241,12 @@ bisa meminta ulang izin Mikrofon / Layar. GitHub menolak file di atas 100 MiB; d
 
 ```bash
 .venv/bin/meetrec devices                      # cek mic dan speaker terdeteksi
-.venv/bin/meetrec record                       # Ctrl-C untuk berhenti -> ~/Recordings/meetrec/<waktu>/
+.venv/bin/meetrec record                       # Ctrl-C untuk berhenti -> <lokasi penyimpanan>/<waktu>/ (Pengaturan > General; bawaan ~/Recordings/meetrec; -o menimpa)
 .venv/bin/meetrec timeline <folder>            # speakers.json (--speakers N bila jumlah orang remote diketahui)
 .venv/bin/meetrec split <folder>               # sections/ per pembicara + _overlaps/
-.venv/bin/meetrec player [folder]             # putar rekaman (default: yang terbaru dan sudah selesai)
+.venv/bin/meetrec player [folder]             # putar rekaman (tanpa folder: daftar rekaman di lokasi penyimpanan)
 .venv/bin/meetrec fullmedia <folder>           # full.mp4: video + audio digabung (file asli tetap)
-.venv/bin/meetrec transcribe <folder>          # transcript.json + .md per pembicara; opsional, butuh extra [transcribe]
+.venv/bin/meetrec transcribe <folder>          # transcript_<model>_<mode>.json + .md; opsional, butuh extra [transcribe]
 ```
 
 `full.mp4` berisi 1 video dan 3 audio: **Mix** (semua suara, default), **Mic (Me)**, dan **System (Remote)**,
@@ -235,5 +256,11 @@ semuanya diselaraskan lewat `meta.json`.
 Format: WAV 16 kHz mono 16-bit (`--rate` untuk mengubah). `meta.json` menyimpan selisih waktu mulai tiap track.
 
 Uji tanpa rekam: `testdata/` (suara TTS sintetis, kebenaran di `testdata/truth.md`).
+
+Uji terarah lokasi penyimpanan + nama berkas transkrip (tanpa mic, tanpa server transkrip; setelan aplikasi yang asli tidak disentuh):
+
+```bash
+.venv/bin/python scripts/uji_lokasi_transkrip.py
+```
 
 Temuan terukur: [docs/FINDINGS.md](docs/FINDINGS.md).

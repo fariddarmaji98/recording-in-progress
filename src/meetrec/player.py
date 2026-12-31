@@ -22,7 +22,7 @@ from PySide6.QtWidgets import (QApplication, QComboBox, QFileDialog, QFrame, QHB
 from .job import Job
 from . import cloud
 from .fullmedia import build_full_media, is_up_to_date, timeline_start
-from .paths import DEFAULT_OUT, list_recordings
+from .paths import DEFAULT_OUT, list_recordings, recordings_root
 from .merge import fmt_time
 from .speakerdata import display_name, load_speakers, load_transcript, set_label
 from .upload import ACTIVE, Upload, UploadManager, list_cloud_recordings
@@ -499,7 +499,7 @@ class PlayerWindow(QWidget):
 
     # --- who speaks when ---------------------------------------------------------------------------
     def load_who(self) -> None:
-        """Read speakers.json / transcript.json of the open recording (if the analysis was done before)."""
+        """Read speakers.json / the newest transcript_*.json of the open recording (if the analysis was done before)."""
         self.speakers = load_speakers(self.folder) if self.folder else None
         self.turns = (load_transcript(self.folder) or []) if self.folder else []
         self._turn_starts = [t["start"] - self.t_start for t in self.turns]
@@ -580,10 +580,10 @@ class PlayerWindow(QWidget):
         """Simpan transkrip ke berkas pilihan user; format ikut ekstensi."""
         if not self.folder:
             return
-        from .transcript import export_transcript
+        from .transcript import export_name, export_transcript
 
         dest, _ = QFileDialog.getSaveFileName(self, "Ekspor transkrip",
-                                              str(self.folder / "transcript.md"),
+                                              str(self.folder / export_name(self.folder)),
                                               "Markdown (*.md);;Teks (*.txt);;Subtitle SRT (*.srt)")
         if not dest:
             return
@@ -1319,6 +1319,8 @@ def run(folder: Path | None = None) -> None:
     app = QApplication.instance() or QApplication(sys.argv)
     from PySide6.QtCore import QSettings
 
-    win = PlayerWindow(DEFAULT_OUT, folder) if folder else RecordingsWindow(DEFAULT_OUT, uploads=UploadManager(QSettings("meetrec", "meetrec")))
+    settings = QSettings("meetrec", "meetrec")
+    root = recordings_root(settings)  # folder yang sama dengan panel (Pengaturan > General)
+    win = PlayerWindow(root, folder) if folder else RecordingsWindow(root, uploads=UploadManager(settings))
     win.show()
     app.exec()

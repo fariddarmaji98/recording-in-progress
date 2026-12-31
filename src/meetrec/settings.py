@@ -1,18 +1,21 @@
 """Pengaturan: a window with a menu on the left (General, Cloud, ...) and the page of the chosen entry on the right.
 
-General: recording options, stored in QSettings when you press Simpan.
+General: where recordings are kept and the recording options, stored in QSettings when you press Simpan.
 Cloud:   rclone setup and cloud accounts. These act at once (they are not part of Simpan); accounts live in
          meetrec's own rclone.conf (see cloud.py).
 """
 from __future__ import annotations
 
+from pathlib import Path
+
 from PySide6.QtCore import QSettings, QSize, Qt, Signal
-from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QFormLayout, QFrame, QHBoxLayout, QLabel, QLineEdit,
+from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout, QFrame, QHBoxLayout, QLabel, QLineEdit,
                                QInputDialog, QMessageBox, QProgressBar, QPushButton, QScrollArea, QStackedWidget, QVBoxLayout, QWidget)
 
 from . import cloud, mcpconn, upload
 from .job import Job
 from .meetbridge import DEFAULT_PORT
+from .paths import DEFAULT_OUT, OUT_SETTING, check_root, recordings_root
 from .widgets import BUTTON_STYLE, FG, SECTION_STYLE, IconButton, Section, SidebarPages, make_icon
 
 AUDIO_RATES = [(16000, "16 kHz: hemat tempat, cukup untuk suara"), (24000, "24 kHz"), (48000, "48 kHz: kualitas tertinggi")]
@@ -50,6 +53,24 @@ class GeneralPage(QWidget):
     def __init__(self, settings: QSettings, token: str, port: int):
         super().__init__()
         form = QFormLayout()
+        # Lokasi penyimpanan: folder induk; tiap rekaman jadi satu subfolder <tanggal_jam> di dalamnya.
+        self.out_dir = QLineEdit(str(recordings_root(settings)))
+        self.out_dir.setToolTip("Folder induk rekaman. Perekam, daftar rekaman, pemutar, dan unduhan cloud memakai folder ini.")
+        pick = QPushButton("Pilih…")
+        pick.clicked.connect(self.pick_out_dir)
+        default = QPushButton("Bawaan")
+        default.setToolTip(str(DEFAULT_OUT))
+        default.clicked.connect(lambda: self.out_dir.setText(str(DEFAULT_OUT)))
+        out_row = QHBoxLayout()
+        out_row.addWidget(self.out_dir, 1)
+        out_row.addWidget(pick)
+        out_row.addWidget(default)
+        form.addRow("Lokasi penyimpanan", out_row)
+        self.out_hint = QLabel("", objectName="status")
+        self.out_hint.setWordWrap(True)
+        form.addRow(self.out_hint)
+        self.out_dir.textChanged.connect(lambda _: self.say_out_dir())
+        self.say_out_dir()
         self.video = QCheckBox("Rekam layar (video.mp4)")
         self.video.setChecked(settings.value("record_video", True, type=bool))
         self.fps = QComboBox()
@@ -83,6 +104,18 @@ class GeneralPage(QWidget):
         v.addStretch(1)
         self.video.toggled.connect(self.fps.setEnabled)
         self.fps.setEnabled(self.video.isChecked())
+
+    OUT_HINT = ("Rekaman baru, daftar rekaman, pemutar, dan unduhan cloud memakai folder ini. Rekaman yang sudah ada "
+                "tidak dipindah: tetap di folder lama dan muncul lagi di daftar kalau folder itu dipilih kembali.")
+
+    def pick_out_dir(self) -> None:
+        d = QFileDialog.getExistingDirectory(self, "Pilih folder penyimpanan", self.out_dir.text().strip() or str(DEFAULT_OUT))
+        if d:
+            self.out_dir.setText(d)
+
+    def say_out_dir(self, error: str = "") -> None:
+        """Teks di bawah kolom: penjelasan biasa, atau (merah) kenapa folder ditolak saat Simpan."""
+        self.out_hint.setText(f'<span style="color:#ff6b6b">Lokasi penyimpanan ditolak: {error}</span>' if error else self.OUT_HINT)
 
 
 # --- Cloud -------------------------------------------------------------------------------------------
@@ -746,6 +779,7 @@ class SettingsDialog(QDialog):
         # the General controls keep their old names on the dialog
         self.video, self.fps, self.rate = self.general.video, self.general.fps, self.general.rate
         self.bridge, self.token = self.general.bridge, self.general.token
+        self.out_dir = self.general.out_dir
 
         main = QWidget()
         mv = QVBoxLayout(main)
@@ -795,11 +829,26 @@ class SettingsDialog(QDialog):
             return
         super().reject()
 
+    def accept(self) -> None:
+        """Simpan. Folder penyimpanan yang tidak bisa dibuat atau ditulisi ditolak di sini: jendela tetap
+        terbuka di General dengan alasannya, dan tidak ada setelan yang berubah."""
+        err = check_root(self.out_dir.text())
+        if err:
+            self.tabs.set_page(0)
+            self.general.say_out_dir(err)
+            return
+        super().accept()
+
     def done(self, result: int) -> None:
         self.add_page.shutdown()
         super().done(result)
 
     def store(self, settings: QSettings) -> None:
+        root = Path(self.out_dir.text().strip()).expanduser()
+        if root == DEFAULT_OUT:
+            settings.remove(OUT_SETTING)  # bawaan = kunci kosong, jadi tetap mengikuti DEFAULT_OUT
+        else:
+            settings.setValue(OUT_SETTING, str(root))
         settings.setValue("record_video", self.video.isChecked())
         settings.setValue("video_fps", self.fps.currentData())
         settings.setValue("audio_rate", self.rate.currentData())

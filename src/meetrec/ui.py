@@ -27,7 +27,7 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QFil
                                QLabel, QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QPushButton, QSlider, QVBoxLayout, QWidget)
 
 from .meetbridge import DEFAULT_PORT, MeetBridge
-from .paths import DEFAULT_OUT
+from .paths import OUT_SETTING, recordings_root
 from .widgets import BUTTON_STYLE, FG, IconButton, make_icon
 from .screen import ScreenRecorder, screen_permission
 from .settings import AUDIO_RATES, VIDEO_FPS, SettingsDialog  # noqa: F401  (re-exported: ui.SettingsDialog)
@@ -360,7 +360,7 @@ class Panel(QWidget):
         self.setStyleSheet(STYLE + BUTTON_STYLE)
         self.settings = QSettings("meetrec", "meetrec")
         self.uploads = UploadManager(self.settings)  # uploads outlive the windows that start them
-        self.out_dir = Path(self.settings.value("out_dir", str(DEFAULT_OUT)))
+        self.out_dir = recordings_root(self.settings)
         self.state = "idle"  # idle | starting | recording | paused
         self._choosing = False  # the 'what to record' picker is open
         self._target: WindowInfo | None = None
@@ -678,7 +678,7 @@ class Panel(QWidget):
         d = QFileDialog.getExistingDirectory(self, "Pilih folder penyimpanan", str(self.out_dir))
         if d:
             self.out_dir = Path(d)
-            self.settings.setValue("out_dir", d)
+            self.settings.setValue(OUT_SETTING, d)
             self.refresh()
 
     # --- what to record ------------------------------------------------------------------------------
@@ -933,6 +933,8 @@ class Panel(QWidget):
         dlg = SettingsDialog(self.settings, self, token=self.bridge.token, port=self.bridge.port, uploads=self.uploads)
         if dlg.exec():
             dlg.store(self.settings)
+            self.out_dir = recordings_root(self.settings)  # rekaman, daftar, pemutar, unduhan cloud berikutnya ke sini
+            self.refresh()
             if self.settings.value("bridge_enabled", True, type=bool):
                 self.bridge.start()
             else:

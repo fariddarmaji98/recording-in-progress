@@ -5,7 +5,7 @@ import time
 from dataclasses import asdict
 from pathlib import Path
 
-from .paths import DEFAULT_OUT
+from .paths import DEFAULT_OUT, recordings_root
 from .speakerdata import DEFAULT_THRESHOLD
 
 
@@ -22,7 +22,7 @@ def cmd_devices(_: argparse.Namespace) -> None:
 def cmd_record(a: argparse.Namespace) -> None:
     from .record import Session
 
-    s = Session(a.out, rate=a.rate, mic=not a.no_mic, system=not a.no_system,
+    s = Session(a.out or recordings_root(), rate=a.rate, mic=not a.no_mic, system=not a.no_system,
                 mic_name=a.mic, speaker_name=a.speaker)
     s.start()
     signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))  # kill also saves
@@ -160,7 +160,8 @@ def main() -> None:
     d.set_defaults(fn=cmd_doctor)
 
     r = sub.add_parser("record", help="rekam mic + suara sistem (dua file terpisah)")
-    r.add_argument("-o", "--out", type=Path, default=DEFAULT_OUT, help=f"folder induk (default {DEFAULT_OUT})")
+    r.add_argument("-o", "--out", type=Path, default=None,
+                   help=f"folder induk (default: lokasi di Pengaturan > General; kalau kosong {DEFAULT_OUT})")
     r.add_argument("--rate", type=int, default=16000, help="sample rate wav (default 16000)")
     r.add_argument("--mic", help="nama mikrofon (default: bawaan sistem)")
     r.add_argument("--speaker", help="nama speaker yang direkam (Windows/Linux; default: bawaan sistem)")

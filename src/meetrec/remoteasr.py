@@ -211,6 +211,19 @@ def server_options(base: str | None = None) -> dict | None:
         return None
 
 
+def server_engine(base: str | None = None) -> tuple[str, bool | None]:
+    """(model, verbatim) yang sedang dipakai server, dari `GET /config` — bahan nama berkas transkrip.
+
+    Dibaca tepat sebelum pekerjaan dikirim, jadi sudah memuat penggantian model/cara yang baru saja
+    diminta. `verbatim` hanya berlaku di provider "local" (faster-whisper milik server); provider lain
+    (Groq) tidak membaca setelan itu, jadi di sana None. Server tidak menjawab: ("", None).
+    """
+    opts = server_options(base) or {}
+    verbatim = opts.get("verbatim")
+    applies = opts.get("asr_provider") == "local" and isinstance(verbatim, bool)
+    return str(opts.get("model") or ""), (verbatim if applies else None)
+
+
 def set_server_model(model: str, base: str | None = None) -> dict:
     """Ganti model lokal server (`PATCH /config`). 409 kalau ada transkrip berjalan."""
     url = f"{(base or default_base()).rstrip('/')}/config"
@@ -244,6 +257,7 @@ def pick_transcriber(base: str | None = None):
             return transcribe(path, language, base=base, on_event=on_event,
                               recording_id=recording_id, on_uploaded=on_uploaded)
         remote.segment_level = True  # satu Word = satu kalimat dari server
+        remote.model, remote.verbatim = server_engine(base)  # untuk nama berkas transkrip
         return remote
 
     def local(wav, language="id", model="small", on_event=None):

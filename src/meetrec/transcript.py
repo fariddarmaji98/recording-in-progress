@@ -16,7 +16,7 @@ from typing import Callable
 
 from .merge import Turn, build_turns, fmt_time, to_markdown
 from .remoteasr import pick_transcriber
-from .speakerdata import DEFAULT_THRESHOLD
+from .speakerdata import DEFAULT_THRESHOLD, current_transcript, transcript_stem
 
 
 def transcript_turns(folder: Path, transcribe: Callable, language: str | None = "id", model: str = "small",
@@ -92,10 +92,26 @@ def _save_id(folder: Path, rid: int) -> None:
     _id_file(folder).write_text(json.dumps({"recording_id": int(rid)}), encoding="utf-8")
 
 
+def engine_label(transcribe: Callable, model: str = "small") -> tuple[str, bool | None]:
+    """(model, verbatim) dari mesin yang dipakai — bahan nama berkas (`transcript_stem`).
+
+    Server (`segment_level`): yang dilaporkan server lewat `pick_transcriber`. Mesin di komputer ini
+    (faster-whisper, `asr.transcribe`): "lokal-<model>" dan selalu "rapi", karena jalur itu selalu
+    memakai VAD dan tidak membaca centang "Apa adanya".
+    """
+    if getattr(transcribe, "segment_level", False):
+        return str(getattr(transcribe, "model", "") or ""), getattr(transcribe, "verbatim", None)
+    return f"lokal-{model}", False
+
+
 def build_transcript(folder: Path, language: str | None = "id", model: str = "small", speakers: int = -1,
                      threshold: float = DEFAULT_THRESHOLD, transcribe: Callable | None = None,
                      on_event: Callable | None = None) -> Path:
-    """Writes transcript.json + transcript.md next to the recording.
+    """Writes transcript_<model>_<mode>.json + .md next to the recording (name: `transcript_stem`).
+
+    Nama berkas = mesin + cara yang menghasilkannya, jadi hasil model atau mode lain tidak menimpa
+    yang sudah ada; menjalankan pasangan yang sama lagi menimpa berkasnya sendiri. Pemutar
+    membaca yang terakhir ditulis (`speakerdata.current_transcript`).
 
     Transkrip = ASR apa adanya: teks + menit tiap baris, tanpa diarization yang
     menahan proses. `speakers`/`threshold` masih diterima supaya pemanggil lama
@@ -109,20 +125,29 @@ def build_transcript(folder: Path, language: str | None = "id", model: str = "sm
         if on_event:
             on_event({"text": text, "pct": pct})
 
-    turns = transcript_turns(folder, transcribe or pick_transcriber(), language, model, on_event=on_event)
-    (folder / "transcript.json").write_text(json.dumps([asdict(t) for t in turns], ensure_ascii=False, indent=1), encoding="utf-8")
-    out = folder / "transcript.md"
+    transcribe = transcribe or pick_transcriber()
+    stem = transcript_stem(*engine_label(transcribe, model))  # dibaca sebelum jalan: itu setelan yang dikirim
+    turns = transcript_turns(folder, transcribe, language, model, on_event=on_event)
+    (folder / f"{stem}.json").write_text(json.dumps([asdict(t) for t in turns], ensure_ascii=False, indent=1), encoding="utf-8")
+    out = folder / f"{stem}.md"
     out.write_text(to_markdown(turns), encoding="utf-8")
-    say(f"{len(turns)} baris transkrip ditulis ke transcript.md", 100)
+    say(f"{len(turns)} baris transkrip ditulis ke {out.name}", 100)
     return out
+
+
+def export_name(folder: Path) -> str:
+    """Nama berkas yang ditawarkan Ekspor: sama dengan transkrip yang sedang tampil, berakhiran .md."""
+    cur = current_transcript(Path(folder))
+    return f"{cur.stem if cur else 'transcript'}.md"
 
 
 def export_transcript(folder: Path, dest: Path) -> Path:
     """Tulis transkrip rekaman ke berkas pilihan user, format dari ekstensi tujuan.
 
     `.srt` = subtitle (nama pembicara ikut di teks), `.txt` = teks saja,
-    sisanya `.md` = `menit.detik: teks` seperti transcript.md. Sumbernya
-    `transcript.json` karena hanya berkas itu yang menyimpan waktu tiap baris.
+    sisanya `.md` = `menit.detik: teks` seperti berkas .md di folder rekaman. Sumbernya
+    berkas .json transkrip yang sedang tampil (`load_transcript`: yang terbaru), karena
+    hanya berkas itu yang menyimpan waktu tiap baris.
     """
     from .speakerdata import load_transcript
 

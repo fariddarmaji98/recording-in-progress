@@ -62,6 +62,6 @@ def to_markdown(turns: list[Turn]) -> str:
 
     Nama pembicara sengaja tidak ditulis di sini — dua orang yang bicara
     bersamaan muncul sebagai dua baris dengan menit yang sama, jadi urutannya
-    terbaca dari waktu, bukan dari label. Nama tetap ada di transcript.json.
+    terbaca dari waktu, bukan dari label. Nama tetap ada di berkas .json-nya.
     """
     return "\n".join(f"{fmt_time(t.start)}: {t.text}" for t in turns) + "\n"

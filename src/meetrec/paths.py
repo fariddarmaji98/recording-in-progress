@@ -3,6 +3,47 @@ from datetime import datetime
 from pathlib import Path
 
 DEFAULT_OUT = Path.home() / "Recordings" / "meetrec"
+OUT_SETTING = "out_dir"  # kunci QSettings: folder induk rekaman (Pengaturan > General, atau ikon folder di panel)
+
+
+def recordings_root(settings=None) -> Path:
+    """Folder induk rekaman yang berlaku: isi Pengaturan, kalau kosong `DEFAULT_OUT`.
+
+    Satu sumber untuk panel, daftar rekaman, pemutar, unduhan cloud, dan CLI, supaya semuanya
+    menunjuk folder yang sama. `settings` = QSettings yang sudah dibuka pemanggil; tanpa itu
+    dibuka sendiri. Tanpa Qt (CLI minimal) atau setelan tak terbaca: `DEFAULT_OUT`.
+    """
+    try:
+        if settings is None:
+            from PySide6.QtCore import QSettings
+
+            settings = QSettings("meetrec", "meetrec")
+        value = str(settings.value(OUT_SETTING, "") or "").strip()
+    except Exception:  # noqa: BLE001
+        value = ""
+    return Path(value).expanduser() if value else DEFAULT_OUT
+
+
+def check_root(path) -> str:
+    """"" kalau `path` bisa dipakai sebagai folder induk rekaman, selain itu alasannya.
+
+    Folder dibuat bila belum ada, lalu dicoba ditulisi: lebih baik ditolak di Pengaturan
+    daripada rekaman gagal disimpan saat Stop.
+    """
+    text = str(path or "").strip()
+    if not text:
+        return "jalur folder kosong"
+    p = Path(text).expanduser()
+    if not p.is_absolute():
+        return f"jalur harus lengkap dari akar (mis. {DEFAULT_OUT}), bukan '{text}'"
+    try:
+        p.mkdir(parents=True, exist_ok=True)
+        probe = p / ".meetrec-tulis"
+        probe.write_text("", encoding="utf-8")
+        probe.unlink()
+    except OSError as e:
+        return f"folder tidak bisa dibuat atau ditulisi: {e.strerror or e}"
+    return ""
 
 
 def list_recordings(root: Path = DEFAULT_OUT) -> list[tuple[Path, str]]:
