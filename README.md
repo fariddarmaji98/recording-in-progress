@@ -62,6 +62,7 @@ dan menaruh programnya di `~/.meetrec/bin` tanpa hak admin. Unduhan yang checksu
 Kartu **+** di bawahnya membuka **halaman baru** "Tambah koneksi cloud" (tombol **Kembali**; tombol close jendela dan Esc di halaman itu juga = kembali ke Pengaturan, seperti semua sub halaman). Pilih platform, beri nama, lalu
 - Google Drive, Dropbox, OneDrive, Box, pCloud: **Login** menjalankan `rclone config create`; browser terbuka, kamu mengizinkan akses, token ditulis ke konfigurasi. **Batal login** atau menutup jendela menghentikannya.
 - Amazon S3 (juga Cloudflare R2, Wasabi, Minio) dan Backblaze B2: isi kunci lalu **Simpan akun**. Kunci ditulis langsung ke file konfigurasi, tidak lewat baris perintah.
+- VPS sendiri (SFTP): isi host, port, username, password lalu **Simpan akun**. Password disandikan rclone (`rclone obscure`, lewat stdin) sebelum ditulis. Saat simpan, meetrec login sekali ke server dengan `--sftp-pin-host-key`: host key server dicatat di `rclone.conf` (percaya pada koneksi pertama), dan koneksi berikutnya menolak server dengan host key lain. Login itu juga memeriksa host, port, username, dan password; kalau gagal akunnya tidak disimpan. Jalur rekaman di server = folder awal user SFTP + folder akun (default `meetrec`).
 
 Tombol di kartu:
 - **select**: menjalankan tes koneksi (daftar folder atas). Kalau lulus, akun ini menjadi **tujuan upload** (kartu berbingkai hijau; hanya satu akun yang bisa terpilih). Kalau gagal, pilihan lama tetap dan galatnya tampil di kartu.

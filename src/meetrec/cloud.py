@@ -143,6 +143,7 @@ class Field:
     required: bool = True
     default: str = ""
     choices: tuple[str, ...] = ()  # non-empty: pick from a list
+    obscure: bool = False          # rclone keeps this value in its own "obscured" form (passwords of sftp, ftp, webdav)
 
 
 @dataclass(frozen=True)
@@ -170,6 +171,12 @@ PROVIDERS = [
     Provider("b2", "Backblaze B2", "b2", "keys", (
         Field("account", "Application key ID"),
         Field("key", "Application key", secret=True),
+    )),
+    Provider("sftp", "VPS sendiri (SFTP)", "sftp", "keys", (
+        Field("host", "Host atau IP server"),
+        Field("port", "Port", required=False, default="22"),
+        Field("user", "Username"),
+        Field("pass", "Password", secret=True, obscure=True),
     )),
 ]
 
@@ -250,18 +257,73 @@ def remove_remote(name: str) -> None:
     _write_private("\n".join(_without(_lines(), name)) + "\n")
 
 
-def save_keys(name: str, prov: Provider, values: dict[str, str]) -> None:
-    """Store an account that is made of keys (S3, B2): checked, written to rclone.conf with owner-only permissions."""
+def save_keys(name: str, prov: Provider, values: dict[str, str], exe: Path | None = None) -> None:
+    """Store an account that is made of keys (S3, B2, SFTP): checked, written to rclone.conf with owner-only permissions.
+
+    An SFTP account is also logged in once right away: that records the server's host key (see pin_host_key) and proves
+    that host, port, username and password work. When that login fails the account is not kept."""
     missing = [f.label for f in prov.fields if f.required and not values.get(f.key, "").strip()]
     if missing:
         raise ValueError("Isi dulu: " + ", ".join(missing))
-    write_remote(name, {"type": prov.backend, **{f.key: values[f.key].strip() for f in prov.fields if values.get(f.key, "").strip()}})
+    if prov.backend == "sftp" or any(f.obscure for f in prov.fields):
+        exe = exe or find_rclone()
+        if exe is None:
+            raise ValueError("rclone belum terpasang. Pasang di ⚙ Pengaturan > Cloud > Setup rclone dulu.")
+    out = {}
+    for f in prov.fields:
+        v = values.get(f.key, "").strip()
+        if v:
+            out[f.key] = obscure(exe, v) if f.obscure else v
+    write_remote(name, {"type": prov.backend, **out})
+    if prov.backend == "sftp":
+        try:
+            pin_host_key(exe, name)
+        except RuntimeError as e:
+            remove_remote(name)
+            raise ValueError(str(e)) from e
 
 
 # --- talking to rclone -------------------------------------------------------------------------------
 def _tail(text: str, n: int = 3) -> str:
     lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
     return " | ".join(lines[-n:]) or "rclone gagal tanpa pesan"
+
+
+def obscure(exe: Path, text: str) -> str:
+    """rclone wants a password in rclone.conf in its own "obscured" form; only rclone itself makes it. The password goes
+    in on stdin, never on the command line (where `ps` would show it)."""
+    try:
+        r = subprocess.run([str(exe), "obscure", "-"], input=text, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10,
+                           **_NO_WINDOW)
+    except (OSError, subprocess.SubprocessError) as e:
+        raise ValueError(f"rclone tidak bisa menyandikan password: {e}") from e
+    out = (r.stdout or "").strip()
+    if r.returncode != 0 or not out:
+        raise ValueError("rclone gagal menyandikan password")
+    return out
+
+
+_PINNED = re.compile(r"Pinned (\S+) host key (SHA256:\S+) for")
+
+
+def pin_host_key(exe: Path, name: str, timeout: int = 40) -> str:
+    """First login to an SFTP account, with `--sftp-pin-host-key`: rclone records the server's host key in rclone.conf
+    and from then on refuses any server that presents another one, so a machine that only answers on the same address
+    cannot collect the password. Returns "<algorithm> SHA256:<fingerprint>". Raises RuntimeError with rclone's message
+    (wrong password, no answer, ...)."""
+    try:
+        r = subprocess.run([str(exe), "--config", str(CONFIG), "--sftp-pin-host-key", "--contimeout", "10s", "--timeout", "20s", "lsd", f"{name}:"],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout, stdin=subprocess.DEVNULL, **_NO_WINDOW)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"Server tidak menjawab dalam {timeout} detik")
+    if r.returncode != 0:
+        errs = "\n".join(ln.split(" CRITICAL: ", 1)[-1] for ln in (r.stderr or "").splitlines() if " CRITICAL: " in ln or " ERROR : " in ln)
+        raise RuntimeError(_tail(errs or r.stderr or r.stdout, 2))  # skip the NOTICE lines about the pinning itself
+    m = _PINNED.search(r.stderr or "")
+    if not m:
+        raise RuntimeError("rclone tidak mencatat host key server, akun tidak disimpan")
+    _write_private("\n".join(_lines()) + "\n")  # owner-only permissions on the file rclone just rewrote
+    return f"{m.group(1)} {m.group(2)}"
 
 
 class OAuthLogin:
